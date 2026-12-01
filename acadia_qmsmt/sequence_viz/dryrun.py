@@ -13,6 +13,7 @@ NCOs or the sequencer GPIO is replaced with a no-op.
 import logging
 import tempfile
 from contextlib import contextmanager
+from itertools import count
 
 import numpy as np
 
@@ -125,15 +126,11 @@ OPERATOR_SYMBOLS = {
 }
 
 
-def describe_operation(value, limit=56):
-    """Render a compiled condition or length expression readably.
+def _describe_condition(value, limit=56):
+    """Render a sequencer condition readably.
 
     ``Operation.__str__`` gives ``Operation(<built-in function eq>, (REG0, 0), {})``;
-    this turns nested operations back into ``REG0 == 0`` (or ``max(131, 122, 103)``
-    for a non-comparison op such as a barrier-padding length). Used both for
-    ``test``/``repeat_until`` conditions (see :func:`branch_recorder`) and, in
-    ``tracing.py``, for a command length that could not be folded to a concrete
-    number (see :func:`~.tracing._operation_value`).
+    this turns nested operations back into ``REG0 == 0``.
     """
     from acadia.compiler import Operation
 
@@ -153,19 +150,8 @@ def describe_operation(value, limit=56):
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
-# attributes a bus-read Source carries: its address, and the pointer counters at the read
-# (see branch_recorder and tracing._register_spy)
-BUS_ADDRESS_ATTR = "_sv_bus_address"
-BUS_STATE_ATTR = "_sv_bus_state"
-
-
-def counters(register_exprs):
-    """The compile-order DSP counters in a register-load map (its tuple keys)."""
-    return {k: v for k, v in (register_exprs or {}).items() if isinstance(k, tuple)}
-
-
 @contextmanager
-def branch_recorder(stack, register_exprs=None):
+def branch_recorder(stack, extents=None):
     """Track which control-flow blocks the sequence is inside while it compiles.
 
     ``test``, ``repeat_until`` and ``loop`` are ``@contextmanager`` generators, so
@@ -178,16 +164,15 @@ def branch_recorder(stack, register_exprs=None):
     fails; with ``False`` the body is out-of-line and the taken path costs two
     extra instructions. Execution order is then not address order.
 
-    ``register_exprs`` is the LIVE register-load map from
-    ``tracing._register_spy``. Each context takes a snapshot of it on entry, because
-    a scratch register is reloaded with a different expression before each use
-    (``flag`` carries a different round's mask at every pass of a round loop) -- so
-    only the value it held right
-    *here* says what this particular ``test`` gates on.
+    ``extents``: if a dict, ``extents[id] = (instruction list, first, end)`` records which acadia
+    Instruction objects each construct created -- its own branch and its whole body. After
+    compile those objects carry their program addresses, which is how the instruction-level
+    emulator finds the exact branch that decides each construct (emulator.construct_map).
     """
     from acadia.sequencer import Sequencer
 
     originals = {}
+    entry_counter = count()
 
     def wrap(name, describe):
         original = getattr(Sequencer, name)
@@ -196,32 +181,34 @@ def branch_recorder(stack, register_exprs=None):
         @contextmanager
         def wrapped(self, *args, **kwargs):
             context = describe(args, kwargs)
-            context["register_exprs"] = dict(register_exprs or {})
-            # the pointer counters at the body's end, so the plan knows what one pass steps;
-            # filled on exit into this same dict object, which every block's copy shares
-            context["exit_counters"] = {}
+            # One id per `with` entry, so two control-flow blocks that describe IDENTICALLY are
+            # still distinguishable. Sibling loops with the same condition are routine: cooling
+            # two qubits emits two `repeat_until(DSP0 == 1)` blocks in a row, and without an id
+            # SequenceTrace.execution_plan would merge them into one body and replay the pair
+            # together instead of each on its own count. The bodies run once here, at compile
+            # time, so one id per entry is exactly one id per control-flow block.
+            context["id"] = next(entry_counter)
             stack.append(context)
+            instructions = self.Instruction.instances
+            first = len(instructions)
             try:
                 with original(self, *args, **kwargs) as value:
                     yield value
             finally:
-                context["exit_counters"].update(counters(register_exprs))
                 stack.pop()
+                if extents is not None:
+                    # after the original's exit code ran, so its closing branch is included
+                    extents[context["id"]] = (instructions, first, len(instructions))
 
         setattr(Sequencer, name, wrapped)
 
     wrap("test", lambda a, k: {
         "kind": "test",
-        "condition": describe_operation(a[0] if a else k.get("condition")),
-        # the raw Operation/Register tree, kept alongside the rendered text so
-        # SequenceTrace.evaluate_condition can substitute this point's register
-        # values into it rather than re-parsing the text (see tracing.py)
-        "condition_obj": a[0] if a else k.get("condition"),
+        "condition": _describe_condition(a[0] if a else k.get("condition")),
         "speculation": k.get("speculation", a[2] if len(a) > 2 else True)})
     wrap("repeat_until", lambda a, k: {
         "kind": "repeat_until",
-        "condition": describe_operation(a[0] if a else k.get("condition")),
-        "condition_obj": a[0] if a else k.get("condition"),
+        "condition": _describe_condition(a[0] if a else k.get("condition")),
         "speculation": None})
     def loop_count(args):
         """Iterations, using the same signatures as ``range`` (see Sequencer.loop)."""
@@ -237,27 +224,87 @@ def branch_recorder(stack, register_exprs=None):
         "condition": f"range{a}" if a else "forever",
         "count": loop_count(a),
         "speculation": None})
-    # tag each bus read with its address (a literal, or the DSP walking the cache), so
-    # a register loaded from one can be resolved from this point's cache
-    original_bus_read = Sequencer.bus_read
-
-    def bus_read(self, address=None, *args, **kwargs):
-        source = original_bus_read(self, address, *args, **kwargs)
-        if address is not None:
-            try:
-                setattr(source, BUS_ADDRESS_ATTR, address)
-                setattr(source, BUS_STATE_ATTR, counters(register_exprs))
-            except Exception:
-                pass
-        return source
-
-    Sequencer.bus_read = bus_read
     try:
         yield
     finally:
-        Sequencer.bus_read = original_bus_read
         for name, original in originals.items():
             setattr(Sequencer, name, original)
+
+
+#: Set by :func:`numeric_check_shim` when it had to stand in for a stale ``acadia.is_numeric``.
+#: Read by the tracer so ``trace.acadia_shims`` / ``summary()`` can say the station needs updating.
+NUMERIC_CHECK_SHIM_NOTE = (
+    "installed acadia predates the fix for numeric checking of Operations with arbitrary "
+    "functions (acadia commit 370fc87, 2026-07-08). Without it, is_numeric() compares "
+    "Operation._op (a FUNCTION) against Operable.NUMERIC_OPERATORS (a dict keyed by STRINGS), so "
+    "NO Operation is ever numeric -- not even add/sub. A barrier that aligns 2+ occupied channels "
+    "emits Operation(max, len_a, len_b) as its alignment dwell; classified non-numeric it is "
+    "pushed onto a DSP, where max has no lowering, and compile dies with 'Unable to find a DSP "
+    "configuration for Operation(<built-in function max>, ...)'. The BOARD, running current "
+    "acadia, resolves that dwell as an assembly-time immediate and runs the sequence fine. "
+    "sequence_viz stood in for the fixed function FOR THIS TRACE ONLY, so the picture matches the "
+    "board -- but every other client-side acadia.compile() on this station still fails. "
+    "Fix the station: reinstall acadia from its source repo (e.g. "
+    "`$ACADIA_ENV/bin/pip install -e /path/to/acadia/pyacadia`), or copy the current "
+    "acadia/sequencer.py over the installed one -- it is the only pure-Python file that differs.")
+
+
+def _is_numeric_fixed(obj):
+    """``acadia.sequencer.is_numeric`` as of acadia commit 370fc87, reproduced verbatim in effect.
+
+    An ``Operation`` is numeric when all of its arguments are; the *function* is not required to be
+    in a whitelist (the point of that commit -- ``max``/``min`` and any other numeric callable are
+    legitimate). Deliberately a faithful stand-in rather than an improvement: this must not make
+    the trace disagree with a correctly-installed acadia.
+    """
+    from acadia.compiler import Operation
+    from acadia.sequencer import DSPConfiguration, ProcessorInstruction, Symbol
+
+    for t in (int, bool, DSPConfiguration, ProcessorInstruction):
+        if isinstance(obj, t) or (isinstance(obj, Symbol)
+                                  and (obj.value_type() is t
+                                       or t in obj.value_type().__bases__)):
+            return True
+    if isinstance(obj, Operation):
+        return (all(_is_numeric_fixed(a) for a in obj._args)
+                and all(_is_numeric_fixed(v) for v in obj._kwargs.values()))
+    try:
+        int(obj)
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+def numeric_check_shim(patch):
+    """Stand in for a STALE ``acadia.is_numeric`` for the duration of a dry run.
+
+    Returns the note describing what was shimmed, or ``None`` when the installed acadia is already
+    correct -- in which case nothing at all is patched.
+
+    Detected behaviourally, not by version: a correct ``is_numeric`` says ``Operation(sub, 1, 1)``
+    is numeric and the stale one does not. So this self-disables the moment the station is updated,
+    and it cannot mask a *future* acadia whose semantics differ for some other reason.
+
+    Patched in BOTH ``acadia.sequencer`` and ``acadia.system``: the internal call sites resolve the
+    module global at call time, but ``system.py`` does ``from .sequencer import is_numeric``, which
+    binds the function object at import -- so patching only the sequencer module would leave
+    ``system``'s copy stale.
+    """
+    from acadia import sequencer, system
+    from acadia.compiler import Operable, Operation
+
+    try:
+        probe = Operation(Operable.NUMERIC_OPERATORS["sub"], 1, 1)
+        if sequencer.is_numeric(probe):
+            return None                       # installed acadia is current -- patch nothing
+    except Exception:                         # unknown acadia shape; leave it alone
+        return None
+
+    logger.warning("sequence_viz: %s", NUMERIC_CHECK_SHIM_NOTE)
+    for module in (sequencer, system):
+        if getattr(module, "is_numeric", None) is not None:
+            patch(module, "is_numeric", staticmethod(_is_numeric_fixed).__func__)
+    return NUMERIC_CHECK_SHIM_NOTE
 
 
 def already_traced(runtime):
@@ -333,6 +380,12 @@ def hardware_stubbed(on_run, runtime=None, allow_instruments=False):
 
     noop = lambda self, *a, **k: None
 
+    # Compatibility, NOT a workaround for a defect in current acadia: if this station's acadia is
+    # older than the numeric-check fix, a legal barrier that the board runs fine cannot be compiled
+    # here at all. Restore the fixed behaviour for this trace so the picture matches the board, and
+    # warn so the station gets updated. Silent no-op on a current acadia.
+    numeric_check_shim(patch)
+
     runtime_classes = [QMsmtRuntime]
     acadia_classes = [Acadia]
     serve_classes = [_defining_class(QMsmtRuntime, "final_serve")]
@@ -373,6 +426,53 @@ def hardware_stubbed(on_run, runtime=None, allow_instruments=False):
     # never connect off-hardware -- 3.7M calls and ~5 s per trace
     for klass in serve_classes:
         patch(klass, "final_serve", noop)
+    # Stubbing `final_serve` is not enough: plenty of archived runtimes call `self.data.serve()`
+    # STRAIGHT from main()'s sweep loop (e.g. DualRail_echo .../runtime.py:1906), and that call
+    # BINDS A REAL SOCKET. A dry run is supposed to leave nothing behind, and this one did not --
+    # tracing two runtimes at once failed 17 of 153 times with "ValueError: Failed to bind to
+    # socket" while the same 17 passed alone, and a trace would equally fail whenever a live
+    # measurement holds the port.
+    #
+    # DataManager is an immutable C type, so its methods cannot be patched (attempting it raises
+    # "cannot set 'serve' attribute of immutable type"). Wrap the runtime's INSTANCE instead: a
+    # proxy that swallows serve/sync and forwards everything else untouched.
+    if runtime is not None and getattr(runtime, "data_manager", None) is not None:
+        real_manager = runtime.data_manager
+
+        class _QuietDataManager:
+            """Forwards to the real DataManager but never touches the network.
+
+            The dunders are spelled out on purpose: Python looks special methods up on the TYPE,
+            not through ``__getattr__``, and runtimes index the manager directly
+            (``self.data["q"].write(...)``), so a proxy without ``__getitem__`` breaks main()
+            rather than quietly forwarding.
+            """
+
+            def serve(self, *a, **k):
+                return None
+
+            def sync(self, *a, **k):
+                return None
+
+            def __getattr__(self, name):
+                return getattr(real_manager, name)
+
+            def __getitem__(self, key):
+                return real_manager[key]
+
+            def __setitem__(self, key, value):
+                real_manager[key] = value
+
+            def __contains__(self, key):
+                return key in real_manager
+
+            def __iter__(self):
+                return iter(real_manager)
+
+            def __len__(self):
+                return len(real_manager)
+
+        patch(runtime, "data_manager", _QuietDataManager())
     for klass in io_classes:
         patch(klass, "set_frequency", noop)
 
