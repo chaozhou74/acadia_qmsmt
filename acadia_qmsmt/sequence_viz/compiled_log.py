@@ -48,9 +48,12 @@ def parse(path):
 def compare(trace, folder):
     """Cross-check a :class:`SequenceTrace` against the folder's ``compiled.log``.
 
-    Compares the multiset of ``(channel, kind, length)`` and the block/trigger
-    count. Returns a dict; ``match`` is True when the re-trace reproduces the
-    archived program exactly.
+    Compares the multiset of ``(channel, kind, length)`` and the trigger count: every block
+    that triggers its channels (``channel_synchronizer(trigger=True)``, the default) is one
+    ``Trigger DMAs`` in the archive. A block queued with ``trigger=False`` (e.g. the counting
+    loop's qubit input) has no trigger of its own -- a later block's trigger plays it -- so it
+    is not counted; how many there were is reported as ``blocks_queued``. Returns a dict;
+    ``match`` is True when the re-trace reproduces the archived program exactly.
 
     Two kinds of traced command are excluded, because the archive cannot contain them and
     counting them would report a mismatch that is not one. Both are reported in the result so
@@ -83,9 +86,11 @@ def compare(trace, folder):
 
     only_archive = archived_counts - retrace_counts
     only_retrace = retrace_counts - archived_counts
+    triggered = sum(1 for b in trace.blocks if getattr(b, "trigger", True))
     return {
-        "match": not only_archive and not only_retrace and triggers == len(trace.blocks),
+        "match": not only_archive and not only_retrace and triggers == triggered,
         "blocks": len(trace.blocks),
+        "blocks_queued": len(trace.blocks) - triggered,
         "triggers": triggers,
         "commands_retrace": sum(retrace_counts.values()),
         "commands_archive": sum(archived_counts.values()),

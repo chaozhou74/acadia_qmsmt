@@ -53,6 +53,23 @@ folder, after the control fuzz leaves a loop pinned, the tab `@19.2 x0` has no m
 under the emulator (they pass with `SEQVIZ_LAYOUT=machine`), and the 2026-11-04 fixtures
 `length-minus-one` pin/pointer cases (2 of 25).
 
+### Sweep of the CSWAP / Z2 round-1 runs — 2026-12-02
+
+`data/claude/20261116/cswap_z2_symmetric/round1`: 7,609 runs of 26 runtime classes in 53 code
+versions (class + `runtime.py` size). Checked the newest run of every experiment folder, up to 8 per
+code version: 225 runs, all 26 classes. Per run: the re-trace against its `compiled.log` and,
+instruction by instruction, its `assembled.log`; the emulator against the drawing at up to 5 points
+(952 comparisons, 0 disagreements); every draw option and three zooms; and the run loaded in the
+SeeQuence panel with the point box moved to the first, middle and last point (598 point changes,
+0 panel faults). Result: 225 / 225 OK.
+
+It found one checker bug: `compiled_log.compare` required as many `Trigger DMAs` in the archive as
+traced blocks, but a block queued with `trigger=False` has no trigger of its own (the counting
+loop: 53 blocks = 38 triggered + 15 queued, 38 triggers archived). It now compares the triggers
+with the triggered blocks and reports `blocks_queued`; the 27 counting runs
+(FourCavityNumberMeasurement, Z2HiggsSimulation) it had flagged have identical command lists and
+now match.
+
 ## Default reset paths and batched shots — 2026-11-01
 
 The GKP report at `msmt_workbench/rfsoc/msmt/loopback_measurements/gkp/`
