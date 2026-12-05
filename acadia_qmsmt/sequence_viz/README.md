@@ -144,40 +144,25 @@ trace.registers        # {"REG0": {"source": "cache[0]", "cache_word": 0}}
 trace.register_label("REG0")           # "REG0 = cache[0]"
 ```
 
-Three ways a length gets its value, in precedence order — `Command.resolution`
-records which was used, and `summary()` reports it per register:
+A length comes from what the program loads at the selected point. `Command.resolution`
+records which applied, and `summary()` reports it per register:
 
-| `resolve_registers={"REG0": 400}` | explicit override, in cycles — for a register with no static value |
-| the cache | automatic, per sweep point |
-| `resolve_indeterminate` | blanket fallback for anything left, e.g. a DSP-driven length |
+| `override` | a pin, `resolve_registers={"REG0": 400}` or `trace.register_overrides`, in cycles |
+| `cache` | the value the program loaded at this sweep point |
+| `unknown` | the value comes from a measurement: drawn cross-hatched |
 
 ### Arithmetic on a register resolves too
 
-A register is often not loaded from the cache directly but computed from one:
-
-```python
-flag.load(rounds_reg & (1 << (k - 1)))     # rounds_reg = cache[0]
-with a.sequencer().test(flag != 0):        # ... run round k
-```
-
-`describe_registers` cannot see this — it reads the compiled program, where the only
-thing attributable to a register is a direct `BUS_DATA -> REGn` bus read, and `flag` is
-reloaded with a *different* mask before each round's test. So the dry run records what
-each register was loaded **with** (the un-evaluated expression, via the register class's
-own `load`), and each `test`/`loop` context snapshots that map as it is entered — which
-is what ties a test to the value its register held *there*, straight out of Python
-execution order. `evaluate_condition` then resolves a condition recursively down to
-cache-fed or pinned leaves.
-
-The practical effect: those round-enable tests follow the sweep point. In a runtime that
-sweeps the round count this way (`rounds_reg` = 0, 1, 3, 7, 15, 31), stepping `point` grows
-the drawn timeline round by round instead of drawing one fixed picture.
+The layout executes the program, so a register computed from the cache
+(`flag.load(rounds_reg & (1 << (k - 1)))`) carries its real value at every test, and
+stepping `point` follows it: in a runtime that sweeps the round count this way, the drawn
+timeline grows round by round.
 
 ### Pinning a measurement-fed register
 
 A register fed by live hardware — `qubit_e = measurement & QUADRANT_2` — has no value
-off-hardware, so the branch it gates can only be guessed. Pin it and the branch is decided
-outright:
+off-hardware, so the branch it gates is decided as if the measured bits were 0 and marked
+guessed. Pin it and every read of the register returns the pinned value:
 
 ```python
 trace.register_overrides["REG0"] = 0        # or the bit the runtime masks for
@@ -215,29 +200,29 @@ releases does the sequencer push the next block's commands, pad with the
 FIFO-latency NOPs from `calculate_trigger_delay`, and trigger again. All of it is
 dead air on every channel, and the visualizer accounts for it.
 
-**Validated against hardware.** The 4-channel DAC→ADC loopback
-(`validation/timing_validation.py`) measures pulse intervals directly. Across
-**29 cases** — straight-line, barrier-padded, stretched, register-driven, looped and
-branched — every one agrees to **≤0.14 ns** (0.028 cycles), excluding three documented
-*measurement* systematics and the two KI_004 variants:
+**Validated against hardware.** The 4-channel DAC→ADC loopback (teak,
+`validation/timing_validation.py`) measures pulse intervals directly. The 63 cases in
+`validation/loopback_timing_cases.py` are one per distinct program (no two run the same
+constructs along the same executed path with the same polls). On 2026-12-03 they agree on all
+230 measured intervals to under 1 ns, except `detune_pair` (2.2 ns), a documented edge
+*measurement* systematic of its slow-ramp detuned pulses. Some of them:
 
 ```
-case                   blocks         gaps (ns)   worst err
-single                      3            [80.0]     0.00 ns
-two_same_block              3            [80.0]     0.00 ns     back-to-back, one block
-two_blocks                  4      [75.0, 80.0]     0.09 ns
-two_blocks_1ch              4      [60.0, 80.0]     0.04 ns     1 DMA push in block 2
-two_blocks_2ch              4      [65.0, 80.0]     0.04 ns     2 pushes
-three_blocks                5 [75.0,75.0,80.0]      0.04 ns     gap recurs per boundary
-four_blocks                 6 [75,75,75,80.0]       0.14 ns     compounds correctly
-batch_nonblocking           3                []     0.00 ns     block=False, seamless
-dwell_between               3            [80.0]     0.12 ns
-register_dwell              3            [80.0]     0.04 ns     length from a register
-barrier_single_channel      3            [80.0]     0.00 ns     padding aligns all 4
-loop_2                      3     [100.0, 90.0]     0.03 ns     unrolled, back-edge costed
-loop_3                      3 [100.0,100.0,90.0]    0.09 ns     linear in pass number
-test_true                   5 [80.0, 75.0, 80.0]    0.04 ns     body taken
-test_false                  4      [95.0, 80.0]     0.10 ns     body skipped, gap predicted
+case                       intervals  worst err   what it checks
+blocks_n                           8    0.06 ns   blocking boundaries in a row
+two_blocks_1ch/2ch/3ch         1/2/3   ≤0.06 ns   1-3 DMA pushes in the next block
+register_dwell                     4    0.02 ns   a length from a register
+stretch_two_blocks_same            4    0.16 ns   a stretched pulse
+loop_n                             4    0.04 ns   loop back-edge (taken branch)
+test_true / test_false           8/4   ≤0.10 ns   test arm taken / skipped
+test_true_nospec                   8    0.13 ns   speculation=False, taken arm
+batch_drain_almost                 2    0.05 ns   block=False batch, almost-empty drain
+rb_stream_uniform                  7    0.78 ns   cache-pointer gate stream
+measure_dma_wait_cmacc             1    0.00 ns   CMACC result poll after a capture wait
+cmacc_feedback_200_40             10    0.04 ns   CMACC poll after 40 cache reads
+fifo_capacity                     16    0.11 ns   descriptor FIFO overflow (34 kept)
+fifo_almost_full_wait              1    0.00 ns   almost-full flag threshold
+random_seq                        29    0.12 ns   a generated composition
 ```
 
 Run `timing_validation.py --revalidate` for the full table.
@@ -247,12 +232,12 @@ The dead time after a block follows from the gateware (`docs/TIMING_MODEL.md`):
 
 | term | where it comes from |
 |---|---|
-| `issue` | counted **exactly out of the compiled program**: instructions from the poll through the next `Trigger DMAs`, along the path that executes (`edge_gap()`). Varies per boundary — 6 for a block with one pulse, 15 when datamover configuration sits in between |
-| `branch_penalty` | 3 cycles per *taken* branch on that path — a loop back-edge or a skipped `test` body; consecutive skipped `test` bodies (each guard jumps only past its own body) are followed as a chain |
-| fixed part | 6 cycles: the poll reads `dma_running` low 1 cycle after the playout ends, the instruction after a hold that waited runs 3 cycles later, and a trigger reaches the output 4 cycles after it executes, less the 2 instructions already in `issue`. The pipeline settings come from the firmware configuration (`tracing.gateware_timing`) |
+| status path | the last sample leaves the DMA, `running` clears, the running dataport and the decoder's read register pass it on, and the hold releases: the next instruction executes 5 cycles after the last output cycle |
+| instructions | the instructions the sequencer executes up to the next `Trigger DMAs`, plus 3 per taken branch (fetch refill) |
+| trigger path | the first sample leaves 4 cycles after the trigger instruction (bus register, trigger dataport, descriptor load, output register) |
 
-A poll that is already satisfied when it first executes falls through in one cycle, so a
-block that ends within a cycle of starting (a one-cycle `dwell`) costs 2 cycles less.
+The emulator runs these registers cycle by cycle (`emulator.py`); the table is what they add
+up to. A poll that is already satisfied when it first executes falls through in one cycle.
 
 At 200 MHz (5 ns/cycle) that lands at **55–100 ns per blocking boundary** on the
 runtimes checked. Real cost varies with the sequence:
@@ -334,7 +319,7 @@ source falls back to the config when a pulse was never loaded.
 | hatched `///` grey | dwell acadia inserted to align channels at a barrier |
 | plain grey | a dwell you scheduled |
 | white outlined bar | ADC capture window |
-| cross-hatched | register/DSP-driven length, symbolic at compile time (`resolve_indeterminate=` to give it a value in cycles) |
+| cross-hatched | a length from a measured value: not known off-hardware (pin the register to draw one) |
 | dotted vertical | barrier inside a synchronizer block |
 | dashed violet box | conditional region; captioned with its condition, plus `— guessed` when the branch could not be decided |
 | pink band | inter-block dead time — see above |
@@ -351,46 +336,20 @@ and they come back.
   placeholder rewritten every run (`swap_copy1` in the DR-tomography runtime) is
   drawn with whatever the selected point loaded; nothing on the plot flags that
   it is 1 of N. Step `point` to see the others.
-- **Register resolution needs an unambiguous cache.** Multiple registers or
-  multiple cache words in play fall back to `resolve_indeterminate`.
 - **Tracing the same runtime object twice fails** (`Processor data is non-empty`) —
   `main()` recompiles onto a sequencer that already holds a program. `trace_folder`
   builds a fresh runtime each call, so this only bites when reusing a live object.
-- **Register-driven lengths are symbolic** at compile time. Pass
-  `resolve_indeterminate` (in cycles) to render a concrete instance.
-- **The inter-block gap is read off the gateware**, not measured at run time, so a
-  gateware change would not raise any error. `docs/TIMING_MODEL.md` lists what it
-  relies on; re-check with `timing_validation.py --revalidate`.
-- **`repeat_until` shows one pass.** Its trip count depends on a live measurement,
-  so there is nothing to unroll. The region is drawn once, outlined, and captioned
-  `repeat_until(REG0 == 0) — 1 of ? passes`. With
-  active reset the real duration is longer by (extra passes) × the body.
-  `loop(N)` does *not* have this limit — it is unrolled exactly (validated to
-  ≤0.09 ns) and each pass is captioned `pass k of N`.
-- **`test(speculation=False)` is not modelled — KI_004.** That layout puts the body
-  out of line, so address order stops being execution order and the instruction
-  count does not apply; measured 25 ns out on the taken arm, and the skipped arm
-  *hangs the sequencer*. Such a region lands in `trace.unsupported_paths` and is
-  captioned `TIMING NOT MODELLED (see KI_004)` rather than drawn as if trusted.
-  The default `speculation=True` is validated on both arms (0.04 / 0.10 ns).
-- **An undecidable `test` is assumed taken — except a mutually-exclusive pair only
-  draws one side.** If the condition cannot be resolved from the cache, the body is
-  drawn and the block is listed in `trace.assumed_paths`, with the caption saying
-  `assumed taken`. A runtime often keeps a data-dependent branch's timing symmetric by
-  compiling it as TWO
-  `test()` blocks whose conditions are exact negations of one another on the same
-  live-measurement-fed register (`test(REGn != 0)` / `test(REGn == 0)`) — real
-  hardware takes exactly one, but each is independently unresolvable off-hardware.
-  Defaulting each independently used to draw BOTH as if they ran;
-  now every `test` whose condition has a counterpart that is its exact textual
-  negation anywhere in the trace (`trace.mutually_exclusive_paths`) picks one side
-  once and every later occurrence of that same physical condition — or its negation,
-  including a register reused across separate `test()` pairs, as in a feedforward
-  repeated over rounds — mirrors it, so exactly one is
-  ever drawn. Nested `test`s are gated correctly too: a block only executes if EVERY
-  enclosing `test`/`loop`/`repeat_until` is taken, not just its innermost one. Force
-  either arm without re-tracing:
-  `trace.path_choices[block_index] = False; trace.relayout()` (same for
-  `trace.loop_counts[block_index] = n`).
+- **The timing is read off the gateware**, not measured at run time, so a gateware change
+  would not raise any error. `docs/TIMING_MODEL.md` lists what the emulator models;
+  re-check with `timing_validation.py --revalidate`.
+- **A decision on a measured value is a guess.** A `test`, `loop` exit or `repeat_until`
+  exit that depends on a measurement is decided as if the measured bits were 0 (one
+  consistent value, so complementary tests draw exactly one arm), captioned `— guessed`,
+  and listed in `trace.assumed_paths`; everything after the first such decision
+  (`trace.assumed_from`) is drawn on that guess. Decide it with a pin, without re-tracing:
+  `trace.path_choices[key] = False; trace.relayout()`, or `trace.loop_counts[key] = n`
+  (`key` from `control_flow_summary()`).
+- **`test(speculation=False)` hangs the board on its skipped arm (KI_004).** The trace shows
+  the same: the program restarts at address 0 and the layout stops with "did not halt".
 - **Readout kernel `.npy` files are not archived** with the folder. If one has
   moved, window loading fails; this does not affect the timeline.

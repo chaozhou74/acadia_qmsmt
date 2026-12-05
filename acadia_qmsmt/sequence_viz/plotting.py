@@ -25,6 +25,7 @@ SERIES_LIGHT = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100",
                 "#e87ba4", "#008300", "#4a3aa7", "#e34948"]
 
 INK_PRIMARY = "#1a1a19"
+NOT_LOADED = "#ff0000"      # a played pulse memory that load_pulse never wrote
 INK_SECONDARY = "#5c5b55"
 INK_MUTED = "#8c8b83"
 SURFACE = "#ffffff"
@@ -182,7 +183,8 @@ def branch_regions(trace):
     :return: ``[(start_cycles, stop_cycles, context, info), ...]``, outermost level first.
         ``context`` is the ``conditional`` prefix down to this construct (its last entry is
         the construct), ``info["level"]`` its nesting level (1 = outermost) and
-        ``info["iteration"]`` which pass this is.
+        ``info["iteration"]`` which pass this is, ``info["outer"]`` the passes of the
+        constructs around it (``(*info["key"], info["outer"])`` pins this execution alone).
     """
     blocks = list(trace.drawn_blocks)
 
@@ -226,16 +228,11 @@ def branch_regions(trace):
                    {"level": level,
                     "key": (first, level - 1),        # as in SequenceTrace.control_flow_summary
                     "iteration": path[-1],
+                    # the passes of the constructs around this one: with "key", the pin key of
+                    # this one execution, (first, depth, outer)
+                    "outer": tuple(path[:-1]),
                     "assumed": first in trace.assumed_paths,
-                    "mutually_exclusive": first in getattr(trace, "mutually_exclusive_paths", ()),
-                    "unsupported": first in getattr(trace, "unsupported_paths", ()),
-                    # an unrolled cache-pointer stream: gate count is resolved,
-                    # so the caption states it instead of "count data-dependent"
-                    "stream_count": (len(block.commands)
-                                     if getattr(block, "stream", False) and len(conditional) == level
-                                     else None),
-                    # a repeat_until whose count was resolved from its condition
-                    # register (see repeat_until_count) -- caption states it too
+                    # passes the emulator ran (None if they differ between executions)
                     "repeat_count": getattr(trace, "repeat_counts", {}).get(first)},
                    path]
             regions.append(run)
@@ -288,11 +285,9 @@ def alias_registers(trace, text):
     """Rewrite ``REGn``/``DSPn`` in a rendered condition to the runtime's own variable
     names -- ``REG4 & 524288 != 0`` -> ``flag & 524288 != 0``.
 
-    Applied at DISPLAY time only. The stored ``condition`` text stays canonical because
-    the mutually-exclusive-pair logic keys on it (see
-    ``SequenceTrace.execution_plan``), and two registers could in principle carry the
-    same alias. Keeping the substitution here also means the caption and the Registers
-    panel name the same register the same way, which is the point.
+    Applied at display time only: two registers could carry the same alias. Keeping the
+    substitution here also means the caption and the Registers panel name the same
+    register the same way.
     """
     names = getattr(trace, "register_names", None)
     if not names:
@@ -303,13 +298,9 @@ def alias_registers(trace, text):
 def branch_caption(trace, context, info):
     """Label for a control-flow region, honest about what is known.
 
-    A ``loop`` has a deterministic count, so the region says which pass it is. A
-    ``repeat_until`` does not -- its count depends on a measurement, so one pass is drawn
-    and the label says so rather than implying the drawn timeline is complete. A ``test``
-    says whether the shown arm was decided from the cache, is one arbitrary side of a
-    mutually-exclusive pair (two ``test()`` blocks on a live-measurement register, e.g.
-    ``REGn != 0`` / ``REGn == 0`` -- see ``SequenceTrace.execution_plan``), or is a bare
-    assumption with no known complement.
+    A ``loop`` or ``repeat_until`` says which pass it is, and of how many when every
+    execution ran the same number. A ``test`` decided on a measured value is marked
+    guessed.
     """
     inner = context[-1]
     # named as in the Registers panel, so a caption and its control read alike
@@ -320,31 +311,12 @@ def branch_caption(trace, context, info):
         return (f"loop {condition} — pass {info['iteration'] + 1} of "
                 f"{count if count else 'unbounded'}")
     if kind == "repeat_until":
-        # A cache-pointer pulse stream is fully unrolled -- its count is read from the
-        # per-point cache -- so say how many gates, not that the count is unknown.
-        count = info.get("stream_count")
-        if count is not None:
-            return f"repeat_until({condition}) — {count} gates"
-        # A counter loop whose target register resolved: draw and label the real count.
         count = info.get("repeat_count")
-        if count is not None:
-            return (f"repeat_until({condition}) — pass {info['iteration'] + 1} "
-                    f"of {count}")
-        return f"repeat_until({condition}) — 1 of ? passes"
+        of = f" of {count}" if count is not None else ""
+        return f"repeat_until({condition}) — pass {info['iteration'] + 1}{of}"
     if kind == "test":
-        if info.get("unsupported"):
-            # KI_004: body is out of line, so the drawn positions are not trustworthy
-            return (f"test({condition}), speculation=False — TIMING NOT MODELLED "
-                    f"(see KI_004)")
-        # A resolved condition gets no annotation at all: the box is already drawn, so
-        # saying "condition true" only restates it. Only a branch we could NOT work out
-        # is marked, and one short word carries that -- whether it is one arm of a
-        # mutually-exclusive pair or a lone assumption is a distinction for
-        # trace.mutually_exclusive_paths, not for a label repeated down the whole plot.
+        # a decided condition gets no annotation: the box is already drawn
         guess = " — guessed" if info.get("assumed") else ""
-        # speculation is True on essentially every runtime (it is the default), so
-        # printing it every time is noise; False is the case worth flagging, and it
-        # already comes with the KI_004 message above.
         return f"test({condition}){guess}"
     return f"{kind}({condition})"
 
@@ -360,21 +332,44 @@ def _stretch_groups(commands):
     return groups
 
 
-def _stretched_time(group, count):
-    """Sample times for a stretched pulse: first half, held middle, second half."""
+def played_samples(trace, head, group=None, source="memory"):
+    """``(times in cycles, complex values)`` the DMA plays for one pulse command, or None.
+
+    A command plays its memory from the start, ``samples_per_cycle`` samples per cycle, for
+    its own length: a command shorter than its memory plays only that prefix. A stretched
+    pulse (``group`` = ARB, CONST_CONT, ARB_CONT) plays the first part, holds the next sample
+    for the stretch, then continues from where the first part stopped. ``times[k]`` is the
+    start of ``values[k]``; the last time is the end of the played pulse.
+    """
+    samples = trace.envelope(head.io_name, head.pulse, source)
+    spc = (trace.samples_per_cycle or {}).get(head.channel)
+    if samples is None or not len(samples) or not spc:
+        return None
+    spc = int(spc)
+    if group is None:
+        n = min(len(samples), int(head.length) * spc)
+        values = samples[:n]
+        times = head.start + np.arange(n + 1) / spc
+        return times, np.concatenate([values, values[-1:]])
     first, hold, second = group
-    half = count // 2
-    return np.concatenate([
-        np.linspace(first.start, first.stop, max(half, 1)),
-        np.linspace(hold.start, hold.stop, 2),
-        np.linspace(second.start, second.stop, max(count - half, 1)),
-    ]), half
+    n1 = min(len(samples), int(first.length) * spc)
+    n2 = min(len(samples) - n1, int(second.length) * spc)
+    held = samples[min(n1, len(samples) - 1)]
+    values = np.concatenate([samples[:n1], [held], samples[n1:n1 + n2]])
+    times = np.concatenate([first.start + np.arange(n1) / spc, [hold.start],
+                            second.start + np.arange(n2) / spc])
+    return np.append(times, second.stop), np.append(values, values[-1:])
 
 
-def _stretched_values(values, half):
-    """Insert the held middle sample into a value array."""
-    held = values[half] if half < len(values) else values[-1]
-    return np.concatenate([values[:half], np.full(2, held), values[half:]])
+def value_at(played, t_cycles):
+    """The played sample at time ``t_cycles`` (cycles), or None outside the pulse."""
+    if played is None:
+        return None
+    times, values = played
+    if not times[0] <= t_cycles <= times[-1]:
+        return None
+    k = int(np.searchsorted(times, t_cycles, side="right")) - 1
+    return complex(values[min(max(k, 0), len(values) - 1)])
 
 
 def _reference_peaks(trace, envelope_scale, envelope_source):
@@ -492,6 +487,7 @@ def draw(ax, trace, xlim_ns=None, show_envelopes=True, label_pulses=True,
     from matplotlib.patches import Patch, Rectangle
 
     # Theme colors, bound as locals so the body below reads the same in either mode.
+    unloaded = trace.unloaded_pulses()
     th = theme or LIGHT_THEME
     INK_PRIMARY = th["ink_primary"]
     INK_SECONDARY = th["ink_secondary"]
@@ -583,7 +579,7 @@ def draw(ax, trace, xlim_ns=None, show_envelopes=True, label_pulses=True,
                     va="center", fontsize=TAB_FONT_PT, color=INK_PRIMARY, clip_on=False,
                     zorder=7)
         ax._seqviz_tabs.append({"x0": x0, "x1": x1, "level": info["level"], "key": info["key"],
-                                "tip": f"{tag} {caption}".strip()})
+                                "outer": info.get("outer", ()), "tip": f"{tag} {caption}".strip()})
     for start, stop, context, info in regions:
         r0, r1 = start * ns, stop * ns
         if r1 < t0 or r0 > t1:
@@ -646,6 +642,7 @@ def draw(ax, trace, xlim_ns=None, show_envelopes=True, label_pulses=True,
                     continue
 
                 pulse = head.pulse
+                not_loaded = bool(pulse) and (head.io_name, pulse) in unloaded
                 key = color_key(head, color_by, group_copies) if pulse else None
                 is_capture = kind == "CONST_CONT" and ch.startswith("ADC")
                 # only inset where something actually butts up against this bar,
@@ -662,7 +659,7 @@ def draw(ax, trace, xlim_ns=None, show_envelopes=True, label_pulses=True,
                 elif is_capture:
                     face, edge, hatch, alpha = SURFACE, INK_SECONDARY, None, 1.0
                     drew_capture = True
-                elif head.symbolic and head.resolution == "fallback":
+                elif head.symbolic and head.resolution == "unknown":
                     # a register/DSP length that could not be recovered from the cache:
                     # drawn indeterminate -- cross-hatched, clamped to a visible width
                     face, edge, hatch, alpha = SURFACE, INK_MUTED, "xx", 1.0
@@ -691,26 +688,26 @@ def draw(ax, trace, xlim_ns=None, show_envelopes=True, label_pulses=True,
                     pulse_rects.append(rect)
                 else:                          # capture/padding/symbolic/dwell
                     ax.add_artist(rect)
+                if not_loaded:                 # an opaque red outline on top of the fill
+                    ax.add_artist(Rectangle(
+                        (x0 * ns, y - LANE_HEIGHT / 2), width * ns, LANE_HEIGHT,
+                        facecolor="none", edgecolor=NOT_LOADED, linewidth=2.0, zorder=3))
 
                 if show_envelopes and detailed and pulse and not head.symbolic:
                     bar_px = (x1 - x0) * ns / span * axes_px
-                    samples = trace.envelope(head.io_name, pulse, envelope_source)
+                    played = played_samples(trace, head, group, envelope_source)
                     reference = peaks.get((head.io_name, pulse), 0.0)
-                    if (bar_px >= ENVELOPE_MIN_PX and samples is not None
-                            and len(samples) and reference > 0):
+                    if bar_px >= ENVELOPE_MIN_PX and played is not None and reference > 0:
+                        times, samples = played
                         # downsample to ~2 points per on-screen pixel (cheap, keeps
                         # detail when zoomed in)
                         target = int(min(len(samples), max(2.0 * bar_px, 8)))
                         if target < len(samples):
-                            keep = np.linspace(0, len(samples) - 1, target).astype(int)
-                            samples = samples[keep]
-                        if group:
-                            times, half = _stretched_time(group, len(samples))
-                            pick = lambda v: _stretched_values(v, half)
-                        else:
-                            # match the fill, so the envelope never overhangs it
-                            times = np.linspace(x0, x0 + width, len(samples))
-                            pick = lambda v: v
+                            keep = np.unique(np.linspace(0, len(samples) - 1, target).astype(int))
+                            times, samples = times[keep], samples[keep]
+                        # never overhang the fill
+                        times = np.minimum(times, x0 + width)
+                        pick = lambda v: v
 
                         xs = times * ns
                         if envelope_mode == "iq":
@@ -733,6 +730,8 @@ def draw(ax, trace, xlim_ns=None, show_envelopes=True, label_pulses=True,
                 if detailed:
                     if head.symbolic:
                         text = trace.register_label(head.symbolic)
+                    elif pulse and not_loaded:
+                        text = "not loaded"
                     elif label_pulses and pulse:
                         # "length" makes pulse labels read in time like the gap and
                         # register labels; "name" keeps the pulse name
@@ -753,8 +752,9 @@ def draw(ax, trace, xlim_ns=None, show_envelopes=True, label_pulses=True,
                                      alpha=0.9) if head.symbolic else None)
                         artist = ax.text((x0 + (x1 - x0) / 2) * ns, y, text,
                                          ha="center", va="center", fontsize=7.5,
-                                         color=INK_PRIMARY, zorder=4, clip_on=True,
-                                         bbox=bbox)
+                                         color=NOT_LOADED if (pulse and not_loaded) else INK_PRIMARY,
+                                         fontweight="bold" if (pulse and not_loaded) else "normal",
+                                         zorder=4, clip_on=True, bbox=bbox)
                         # remember the drawn bar extent so a label wider than its
                         # bar can be hidden once xlim is set (hover shows it then)
                         label_marks.append((artist, x0 * ns, (x0 + width) * ns))
@@ -841,10 +841,34 @@ def draw(ax, trace, xlim_ns=None, show_envelopes=True, label_pulses=True,
                       bbox_to_anchor=(1.005, 1.0), frameon=False, fontsize=8,
                       labelcolor=INK_PRIMARY)
 
+    pad = 6.0 + ax._seqviz_tab_levels * TAB_ROW_PT       # above the tab rows
     ax.set_title("" if title is False else
                  title or f"{trace.runtime_class} - step {trace.point}",
-                 fontsize=10, color=INK_PRIMARY, loc="left",
-                 pad=6.0 + ax._seqviz_tab_levels * TAB_ROW_PT)   # above the tab rows
+                 fontsize=10, color=INK_PRIMARY, loc="left", pad=pad)
+    warnings = []
+    if unloaded:
+        names = ", ".join(f"{io}.{p}" for io, p in sorted(unloaded))
+        warnings.append(f"Warning: {len(unloaded)} pulse memor{'y is' if len(unloaded) == 1 else 'ies are'}"
+                        f" played but never loaded; the board plays whatever {'it' if len(unloaded) == 1 else 'they'}"
+                        f" held from earlier runs: {names}")
+    # what the emulator found the board would do wrong (a write into a full command queue is
+    # lost, a command word from an unknown value, ...) and a run that never ends
+    problems = list(getattr(trace, "problems", None) or [])
+    warnings += [f"Warning: {problem}" for problem in problems[:3]]
+    if len(problems) > 3:
+        warnings.append(f"Warning: and {len(problems) - 3} more of the same kind")
+    if getattr(trace, "capped", False):
+        warnings.append("Warning: the program had not ended when the drawing stopped (block limit); "
+                        "the board would not finish it")
+    if warnings:
+        import textwrap
+        # wrapped to the plot's width (bold 9 pt: ~0.62 em per character)
+        width_px = ax.get_window_extent().width
+        per_line = max(int(width_px / (9 * 0.62 * ax.figure.dpi / 72.0)), 30)
+        ax.annotate("\n".join(line for warning in warnings for line in textwrap.wrap(warning, per_line)),
+                    xy=(0, 1), xycoords="axes fraction", xytext=(0, pad + 16), textcoords="offset points",
+                    ha="left", va="bottom", fontsize=9, fontweight="bold", color=NOT_LOADED,
+                    annotation_clip=False, linespacing=1.15)
     return t0, t1
 
 

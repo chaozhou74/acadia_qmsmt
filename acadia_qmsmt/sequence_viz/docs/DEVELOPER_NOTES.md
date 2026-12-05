@@ -15,8 +15,12 @@ usage see `README.md`; for the timing model and its hardware validation see
   with `speculation=False` the body is relocated to the program tail, but the `STACK → PC`
   return lands inline on the guard's fall-through path — so the skip path pops an empty
   return stack and jumps to garbage. Wants a fix in acadia (`compiler.block_end` return
-  placement), not a workaround here. The tracer flags such blocks in `unsupported_paths`;
+  placement), not a workaround here. The emulator runs the same return and restarts the
+  program at address 0, so the trace reports that the program did not halt;
   `speculation=True` (the default) is validated on both arms.
+- **KI_005** — acadia cannot assemble a negative immediate (`STP.assemble` packs it unsigned),
+  so `test(reg == -1)` fails at compile time; and only `x < 0` / `0 <= x` compile as ordered
+  comparisons.
 
 ## Instrument safety — do not weaken this
 
@@ -34,9 +38,11 @@ in a Jupyter kernel those contexts belong to ipykernel, and destroying them kill
 
 ## Breadth test
 
-Every distinct runtime class in one station's full archive (39 classes) was traced as a
-breadth test — **37 succeed**, and `compare_with_compiled_log` matches on all 37; the other 2
-are the instrument-touching ones above, blocked by design. A good regression set spans the
+The newest run of every runtime class in two cooldowns of one station (91 classes) was traced
+with the emulator as a breadth test: **88 match** their `compiled.log`; 2 are the
+instrument-touching ones above, blocked by design, and 1 raised in `main()` on the board as well
+(a pulse scaled above 1), so the dry run fails the same way. The most cycles any of them needed
+evaluated one by one was 2145. A good regression set spans the
 runtime shapes: single-block, register-driven (T1/T2), loop, `test`, `repeat_until`, stretch,
 and multi-rail — the `selftest_folders` in `validation/paths.local.yaml` are picked that way.
 
@@ -51,21 +57,14 @@ Two bugs the sweep found, now fixed:
 
 ## Gotchas
 
-- **Never compare two `conditional` context dicts with plain `==`.** Since 2026-09-25
-  each carries the raw condition `Operation`/`Register` tree (`condition_obj`, next to
-  the already-rendered `condition` text) so `evaluate_condition` can substitute this
-  point's register values into it. `Operation`/`Register` overload comparison
-  operators to build ANOTHER symbolic `Operation` rather than a bool, so `dict.__eq__`
-  -- which compares values with `==` -- raises `TypeError: __bool__ should return
-  bool, returned Operation` the moment it reaches that key, which it will as soon as
-  two *different* `test()`/`repeat_until()` calls happen to render identical text
-  (the same register reloaded and re-tested every pass of a Python loop, e.g. the
-  `flag != 0` idiom of a round loop). Use `tracing._same_context`
-  (a single context) or `tracing._same_conditional` (a whole `conditional` tuple) --
-  both compare `condition_obj` by identity instead, which is also the semantically
-  right test (every block compiled inside one `with test(...):` shares the exact same
-  `condition_obj` reference; a different call gets a fresh one even with identical
-  text). `execution_plan`/`_plan_level` and `plotting.branch_regions` both need this.
+- **Compare control-flow contexts by their `id`** (`tracing._same_context` /
+  `_same_conditional`). Each `with test/loop/repeat_until` the dry run records gets its own id;
+  a context also carries the raw condition tree (`condition_obj`), whose `Operation` overloads
+  `==` to build another `Operation`, so `dict ==` on contexts raises.
+- **Read a cache word through a pointer with `bus_read(pointer, latency=a._bus_latency("cache"))`**,
+  and walk the pointer with `configure(mode="P+1")`. acadia's `bus_read` defaults to no latency
+  (the board reads stale bus data), and `DSP.load` leaves the DSP in mode `AB`, where
+  `pulse_cep()` reloads the same address.
 - **A runtime object can only be traced once** (`Processor data is non-empty`). `trace_folder`
   builds a fresh one each call; `already_traced()` gives the explanatory error.
 - **Tracing must not mutate the runtime.** `duplicate_pulse` appends to `io._config["pulses"]`,
@@ -80,7 +79,5 @@ Two bugs the sweep found, now fixed:
 ## Open items
 
 1. KI_004 wants a fix in acadia (`compiler.block_end` return placement), not a workaround here.
-2. `repeat_until` has no hardware validation and cannot have one; if a way to bound the trip
-   count from archived data turns up, that changes.
-3. The Qt wrapper now lives in acadia_gui (`gui/sequence_view.py`); finish wiring it into the
+2. The Qt wrapper now lives in acadia_gui (`gui/sequence_view.py`); finish wiring it into the
    data browser (a toggle between the live plot view and the sequence view).

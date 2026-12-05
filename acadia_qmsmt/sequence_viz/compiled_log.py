@@ -48,30 +48,43 @@ def parse(path):
 def compare(trace, folder):
     """Cross-check a :class:`SequenceTrace` against the folder's ``compiled.log``.
 
-    Compares the multiset of ``(channel, kind, length)`` and the block/trigger
-    count. Returns a dict; ``match`` is True when the re-trace reproduces the
-    archived program exactly.
+    Compares the multiset of ``(channel, kind, length)`` and the trigger count. Every block
+    that triggers its channels (``channel_synchronizer(trigger=True)``, the default) is one
+    ``Trigger DMAs`` in the archive; a block queued with ``trigger=False`` is played by a
+    later block's trigger, so it is not counted (reported as ``blocks_queued``). Returns a
+    dict; ``match`` is True when the re-trace reproduces the archived program exactly.
+
+    Two kinds of traced command are left out of the comparison, and counted in the result:
+    ``symbolic`` (a register-driven length: the archived word holds what the register held)
+    and ``zero_length`` (``Acadia.command_dma`` encodes ``length - 1``, so a 0-cycle command is
+    not emitted at all, while acadia's schedule still lists it).
     """
     archived, triggers = parse(folder)
     archived_counts = Counter((ch, kind, length) for ch, kind, _, length in archived)
 
     retrace_counts = Counter()
-    symbolic = 0
+    symbolic = zero_length = 0
     for c in trace.static_commands:
         if c.symbolic:
             symbolic += 1
+            continue
+        if not c.length:
+            zero_length += 1
             continue
         retrace_counts[(c.channel, c.kind, c.length)] += 1
 
     only_archive = archived_counts - retrace_counts
     only_retrace = retrace_counts - archived_counts
+    triggered = sum(1 for b in trace.blocks if b.trigger)
     return {
-        "match": not only_archive and not only_retrace and triggers == len(trace.blocks),
+        "match": not only_archive and not only_retrace and triggers == triggered,
         "blocks": len(trace.blocks),
+        "blocks_queued": len(trace.blocks) - triggered,
         "triggers": triggers,
         "commands_retrace": sum(retrace_counts.values()),
         "commands_archive": sum(archived_counts.values()),
         "symbolic_retrace": symbolic,
+        "zero_length_retrace": zero_length,
         "only_in_archive": dict(only_archive),
         "only_in_retrace": dict(only_retrace),
     }

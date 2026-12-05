@@ -21,6 +21,8 @@ currently in view, and marks outside it are culled.
 import math
 import time
 
+import numpy as np
+
 from matplotlib.backend_bases import TimerBase
 from matplotlib.transforms import Bbox
 
@@ -53,7 +55,9 @@ class SequenceView:
         self.draw_kwargs = draw_kwargs
         self.on_viewport = on_viewport      # called with the time window after each render
         self.on_lanes = on_lanes            # ... and with the lane range (a scrollbar each)
-        self.on_tab = on_tab                # called with (construct key, event) on a tab click
+        # called with (construct key, event, outer) on a tab click; outer = the passes of the
+        # constructs around the clicked box, which with the key names that one execution
+        self.on_tab = on_tab
 
         self.full_xlim = (0.0, max(trace.length_ns, 1.0))
         self.xlim_ns = self.full_xlim
@@ -332,7 +336,7 @@ class SequenceView:
         tab = self._hit_tab(event)
         if tab is not None:                 # above the axes, so never a zoom drag
             if event.button == 1 and self.on_tab is not None:
-                self.on_tab(tab["key"], event)
+                self.on_tab(tab["key"], event, tab.get("outer", ()))
             return
         if event.inaxes is not self.ax:
             return
@@ -503,7 +507,7 @@ class SequenceView:
                 by_channel.setdefault(c.channel, []).append(c)
         index = []
         # pulses only, for the bottom-left time/IQ readout: (lane y, x0, x1 in the plotted
-        # unit, io name, pulse name) -- enough to sample the envelope at the hovered time
+        # unit, head command, stretch group or None) -- sampled lazily at the hovered time
         self._pulse_iq = []
         for ch, cmds in by_channel.items():
             cmds = sorted(cmds, key=lambda c: c.start)
@@ -525,8 +529,7 @@ class SequenceView:
                     index.append((lane[ch], x0 * ns, x1 * ns, head.pulse,
                                   length_ns, "toggle"))
                     if head.io_name:
-                        self._pulse_iq.append(
-                            (lane[ch], x0 * ns, x1 * ns, head.io_name, head.pulse))
+                        self._pulse_iq.append((lane[ch], x0 * ns, x1 * ns, head, group))
                 elif head.kind == "CONST_CONT" and ch.startswith("ADC"):
                     index.append((lane[ch], x0 * ns, x1 * ns, "capture",
                                   length_ns, "toggle"))
@@ -713,7 +716,8 @@ class SequenceView:
         iq = self._iq_at(event)
         text = (time_str if iq is None else
                 f"{time_str}   |A| = {abs(iq):.3f}   "
-                f"IQ = {iq.real:+.3f}{iq.imag:+.3f}j")
+                f"IQ = {iq.real:+.3f}{iq.imag:+.3f}j   "
+                f"phase = {np.degrees(np.angle(iq)):+.1f}°")
         if text == self._readout_text:
             return False
         self._readout.set_text(text)
@@ -722,20 +726,19 @@ class SequenceView:
         return True
 
     def _iq_at(self, event):
-        """Complex envelope value (DAC full scale) at the hovered pulse and time, or None
-        when the cursor is not on a pulse. The envelope is sampled evenly across the bar,
-        matching how draw() lays it down."""
+        """Complex envelope value (DAC full scale) the DMA plays at the hovered pulse and
+        time, from the envelope source the plot is drawn with, or None when the cursor is
+        not on a pulse (see plotting.played_samples: a command plays the start of its memory,
+        a stretched pulse holds a sample in between)."""
+        from .plotting import played_samples, value_at
         x, y = event.xdata, event.ydata
         if y is None:
             return None
-        for lane_y, x0, x1, io_name, pulse in self._pulse_iq:
+        source = self.draw_kwargs.get("envelope_source", "memory")
+        cycles = x * self.divisor / self.trace.ns_per_cycle
+        for lane_y, x0, x1, head, group in self._pulse_iq:
             if x0 <= x <= x1 and abs(y - lane_y) <= self.HOVER_HALF_HEIGHT:
-                samples = self.trace.envelope(io_name, pulse)
-                if samples is None or not len(samples):
-                    return None
-                frac = (x - x0) / (x1 - x0) if x1 > x0 else 0.0
-                idx = int(round(min(max(frac, 0.0), 1.0) * (len(samples) - 1)))
-                return complex(samples[idx])
+                return value_at(played_samples(self.trace, head, group, source), cycles)
         return None
 
     def _hide_hover(self):

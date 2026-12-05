@@ -10,8 +10,10 @@ of an mmap, which keeps ``load_pulse``, ``load_windows`` and cache writes workin
 -- they simply write into host memory. Everything that talks to the RFDC, the
 NCOs or the sequencer GPIO is replaced with a no-op.
 """
+import copy
 import logging
 import tempfile
+import itertools
 from contextlib import contextmanager
 
 import numpy as np
@@ -40,6 +42,11 @@ class InstrumentAccessBlocked(Exception):
     """
 
 
+#: Every byte of a DAC waveform memory starts as this in a dry run, so a memory the runtime
+#: never wrote (by load_pulse or any other way) can be told from one it filled, zeros included.
+UNWRITTEN_BYTE = 0x5A
+
+
 def fake_attach(self):
     """Stand-in for ``Acadia.attach`` that maps host buffers instead of /dev/mem.
 
@@ -53,12 +60,12 @@ def fake_attach(self):
     self._mem_maps = []
     self._fake_buffers = []
 
-    def attach_pool(pool):
+    def attach_pool(pool, fill=0):
         needed = max((inst._resource_id + inst._resource_size
                       for inst in pool.instances), default=0)
         if not needed:
             return                      # nothing allocated in this pool
-        buf = bytearray(needed + (1 << 16))     # slack for late allocations
+        buf = bytearray([fill]) * (needed + (1 << 16))     # slack for late allocations
         self._fake_buffers.append(buf)
         pool.attach(buf)
         for inst in pool.instances:
@@ -68,10 +75,11 @@ def fake_attach(self):
                 count=inst.size, offset=ai["offset"]).reshape(inst.shape)
 
     pools = [self.CacheArray, self.OCMArray,
-             self.PLDDR0Array, self.PLDDR1Array, self.PSDDRArray]
-    pools += list(self.DACArray) + list(self.CMACCKernelArray)
+             self.PLDDR0Array, self.PLDDR1Array, self.PSDDRArray] + list(self.CMACCKernelArray)
     for pool in pools:
         attach_pool(pool)
+    for pool in self.DACArray:
+        attach_pool(pool, UNWRITTEN_BYTE)
 
     self._sequencer_instruction_memory = bytearray(
         self._firmware["sequencer_instruction_memory"]["size_bits"] // 8)
@@ -153,19 +161,11 @@ def describe_operation(value, limit=56):
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
-# attributes a bus-read Source carries: its address, and the pointer counters at the read
-# (see branch_recorder and tracing._register_spy)
-BUS_ADDRESS_ATTR = "_sv_bus_address"
-BUS_STATE_ATTR = "_sv_bus_state"
-
-
-def counters(register_exprs):
-    """The compile-order DSP counters in a register-load map (its tuple keys)."""
-    return {k: v for k, v in (register_exprs or {}).items() if isinstance(k, tuple)}
+_construct_ids = itertools.count()
 
 
 @contextmanager
-def branch_recorder(stack, register_exprs=None):
+def branch_recorder(stack):
     """Track which control-flow blocks the sequence is inside while it compiles.
 
     ``test``, ``repeat_until`` and ``loop`` are ``@contextmanager`` generators, so
@@ -177,13 +177,6 @@ def branch_recorder(stack, register_exprs=None):
     ``True`` the body is inline and the branch jumps past it when the condition
     fails; with ``False`` the body is out-of-line and the taken path costs two
     extra instructions. Execution order is then not address order.
-
-    ``register_exprs`` is the LIVE register-load map from
-    ``tracing._register_spy``. Each context takes a snapshot of it on entry, because
-    a scratch register is reloaded with a different expression before each use
-    (``flag`` carries a different round's mask at every pass of a round loop) -- so
-    only the value it held right
-    *here* says what this particular ``test`` gates on.
     """
     from acadia.sequencer import Sequencer
 
@@ -196,16 +189,20 @@ def branch_recorder(stack, register_exprs=None):
         @contextmanager
         def wrapped(self, *args, **kwargs):
             context = describe(args, kwargs)
-            context["register_exprs"] = dict(register_exprs or {})
-            # the pointer counters at the body's end, so the plan knows what one pass steps;
-            # filled on exit into this same dict object, which every block's copy shares
-            context["exit_counters"] = {}
+            # which of the sequencer's instructions this construct created: indices into
+            # Instruction.instances before its body, its body, and after its body. Filled as
+            # the construct compiles, into one dict that every block's copy shares.
+            instances = self.Instruction.instances
+            context["id"] = next(_construct_ids)
+            context["extent"] = {"instances": instances, "entry": len(instances)}
             stack.append(context)
             try:
                 with original(self, *args, **kwargs) as value:
+                    context["extent"]["body"] = len(instances)
                     yield value
+                    context["extent"]["body_end"] = len(instances)
             finally:
-                context["exit_counters"].update(counters(register_exprs))
+                context["extent"]["exit"] = len(instances)
                 stack.pop()
 
         setattr(Sequencer, name, wrapped)
@@ -213,9 +210,7 @@ def branch_recorder(stack, register_exprs=None):
     wrap("test", lambda a, k: {
         "kind": "test",
         "condition": describe_operation(a[0] if a else k.get("condition")),
-        # the raw Operation/Register tree, kept alongside the rendered text so
-        # SequenceTrace.evaluate_condition can substitute this point's register
-        # values into it rather than re-parsing the text (see tracing.py)
+        # the raw Operation/Register tree, for the registers a test gates on
         "condition_obj": a[0] if a else k.get("condition"),
         "speculation": k.get("speculation", a[2] if len(a) > 2 else True)})
     wrap("repeat_until", lambda a, k: {
@@ -237,25 +232,9 @@ def branch_recorder(stack, register_exprs=None):
         "condition": f"range{a}" if a else "forever",
         "count": loop_count(a),
         "speculation": None})
-    # tag each bus read with its address (a literal, or the DSP walking the cache), so
-    # a register loaded from one can be resolved from this point's cache
-    original_bus_read = Sequencer.bus_read
-
-    def bus_read(self, address=None, *args, **kwargs):
-        source = original_bus_read(self, address, *args, **kwargs)
-        if address is not None:
-            try:
-                setattr(source, BUS_ADDRESS_ATTR, address)
-                setattr(source, BUS_STATE_ATTR, counters(register_exprs))
-            except Exception:
-                pass
-        return source
-
-    Sequencer.bus_read = bus_read
     try:
         yield
     finally:
-        Sequencer.bus_read = original_bus_read
         for name, original in originals.items():
             setattr(Sequencer, name, original)
 
@@ -276,7 +255,8 @@ def preserved_runtime_state(runtime):
     ``io._config`` into ``kwargs.json``, so tracing a runtime and then deploying
     the same object would archive the tracer's leftover duplicates.
 
-    Restores the pulse mapping, the pulse cache and the allocated ADC memories.
+    Restores each IO's whole configuration (deep: a setting changed inside a pulse comes
+    back too), the pulse cache and the allocated ADC memories.
     Allocations inside the Acadia object itself (sequencer programs, waveform
     memory) cannot be undone -- which is why a traced runtime still must not be
     traced again; see :func:`already_traced`.
@@ -288,16 +268,17 @@ def preserved_runtime_state(runtime):
         config = getattr(io, "_config", None)
         saved.append((
             io,
-            dict(config.get("pulses", {})) if isinstance(config, dict) else None,
+            copy.deepcopy(config) if isinstance(config, dict) else None,
             dict(getattr(io, "_pulse_cache", {}) or {}),
             dict(getattr(io, "_allocated_memories", {}) or {}),
         ))
     try:
         yield
     finally:
-        for io, pulses, pulse_cache, memories in saved:
-            if pulses is not None:
-                io._config["pulses"] = pulses
+        for io, config, pulse_cache, memories in saved:
+            if config is not None:
+                io._config.clear()                  # in place: others may hold this dict
+                io._config.update(config)
             if hasattr(io, "_pulse_cache"):
                 io._pulse_cache.clear()
                 io._pulse_cache.update(pulse_cache)
@@ -373,6 +354,40 @@ def hardware_stubbed(on_run, runtime=None, allow_instruments=False):
     # never connect off-hardware -- 3.7M calls and ~5 s per trace
     for klass in serve_classes:
         patch(klass, "final_serve", noop)
+    # A runtime that hands data to the PC itself (self.data.serve() / sync() inside main())
+    # would reach the real data manager, which binds a socket. DataManager is an immutable C
+    # type, so its methods cannot be patched: the runtime's instance is wrapped instead, in a
+    # stand-in that swallows serve/sync and forwards everything else. The dunders are spelled
+    # out because Python looks them up on the type, and runtimes index the manager directly.
+    if runtime is not None and getattr(runtime, "data_manager", None) is not None:
+        real_manager = runtime.data_manager
+
+        class _QuietDataManager:
+            def serve(self, *a, **k):
+                return None
+
+            def sync(self, *a, **k):
+                return None
+
+            def __getattr__(self, name):
+                return getattr(real_manager, name)
+
+            def __getitem__(self, key):
+                return real_manager[key]
+
+            def __setitem__(self, key, value):
+                real_manager[key] = value
+
+            def __contains__(self, key):
+                return key in real_manager
+
+            def __iter__(self):
+                return iter(real_manager)
+
+            def __len__(self):
+                return len(real_manager)
+
+        patch(runtime, "data_manager", _QuietDataManager())
     for klass in io_classes:
         patch(klass, "set_frequency", noop)
 

@@ -23,8 +23,7 @@ from .folder import is_data_folder, trace_folder
 from .interactive import SequenceView, interactive_view
 from .plotting import (assign_colors, base_pulse, branch_caption,
                        branch_regions, draw, plot_trace)
-from .tracing import (Block, Command, SequenceTrace, describe_registers,
-                      trace_runtime)
+from .tracing import Block, Command, SequenceTrace, trace_runtime
 
 __all__ = [
     "plot_folder", "plot_runtime", "explore_folder", "explore_runtime",
@@ -33,33 +32,31 @@ __all__ = [
     "assign_colors", "base_pulse", "branch_regions", "branch_caption",
     "is_data_folder",
     "parse_compiled_log", "compare_with_compiled_log",
-    "SequenceTrace", "Block", "Command", "describe_registers",
+    "SequenceTrace", "Block", "Command",
     "fake_attach", "hardware_stubbed", "StopDryRun",
     "InstrumentAccessBlocked",
 ]
 
 
-def plot_folder(folder, point=0, resolve_indeterminate=0, use_saved_qmsmt=True,
+def plot_folder(folder, point=0, use_saved_qmsmt=True,
                 overrides=None, **plot_kwargs):
     """Trace an archived data folder and plot it. Returns ``(fig, ax, trace)``."""
     trace = trace_folder(folder, point=point,
-                         resolve_indeterminate=resolve_indeterminate,
                          use_saved_qmsmt=use_saved_qmsmt,
                          overrides=overrides)
     fig, ax = plot_trace(trace, **plot_kwargs)
     return fig, ax, trace
 
 
-def plot_runtime(runtime, point=0, resolve_indeterminate=0, **plot_kwargs):
+def plot_runtime(runtime, point=0, **plot_kwargs):
     """Trace a live runtime object and plot it. Returns ``(fig, ax, trace)``."""
-    trace = trace_runtime(runtime, point=point,
-                          resolve_indeterminate=resolve_indeterminate)
+    trace = trace_runtime(runtime, point=point)
     trace.source = "live runtime"
     fig, ax = plot_trace(trace, **plot_kwargs)
     return fig, ax, trace
 
 
-def explore_folder(folder, point=0, resolve_indeterminate=0,
+def explore_folder(folder, point=0,
                    use_saved_qmsmt=True, overrides=None, trace_kwargs=None,
                    **view_kwargs):
     """Trace a data folder and open it in an interactive view (drag to zoom).
@@ -68,15 +65,13 @@ def explore_folder(folder, point=0, resolve_indeterminate=0,
     Returns the :class:`SequenceView`; its ``.trace`` holds the data.
     """
     trace = trace_folder(folder, point=point,
-                         resolve_indeterminate=resolve_indeterminate,
                          use_saved_qmsmt=use_saved_qmsmt,
                          overrides=overrides, **(trace_kwargs or {}))
     return interactive_view(trace, **view_kwargs)
 
 
-def explore_runtime(runtime, point=0, resolve_indeterminate=0, **view_kwargs):
+def explore_runtime(runtime, point=0, **view_kwargs):
     """Trace a live runtime and open it in an interactive view (drag to zoom)."""
-    trace = trace_runtime(runtime, point=point,
-                          resolve_indeterminate=resolve_indeterminate)
+    trace = trace_runtime(runtime, point=point)
     trace.source = "live runtime"
     return interactive_view(trace, **view_kwargs)

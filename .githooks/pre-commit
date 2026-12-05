@@ -1,0 +1,17 @@
+#!/bin/sh
+# Bump the last digit of the version in acadia_qmsmt/_version.py on every commit. Enable once per
+# clone with
+#     git config core.hooksPath .githooks
+# Skipped when the commit already changes the version (a bump by hand), and on --amend.
+case "$(ps -o args= -p "$PPID" 2>/dev/null)" in *--amend*) exit 0 ;; esac
+file=acadia_qmsmt/_version.py
+pattern="__version__ = '[0-9]*\.[0-9]*\.[0-9]*'"
+staged=$(git show ":$file" 2>/dev/null | grep -o "$pattern") || exit 0
+[ "$staged" = "$(git show "HEAD:$file" 2>/dev/null | grep -o "$pattern")" ] || exit 0
+old=$(echo "$staged" | sed "s/__version__ = '\(.*\)'/\1/")
+new=$(echo "$old" | awk -F. '{printf "%d.%d.%d", $1, $2, $3 + 1}')
+# the staged copy (other staged or unstaged edits of the file stay as they are) and the working copy
+blob=$(git show ":$file" | sed "s/__version__ = '$old'/__version__ = '$new'/" | git hash-object -w --stdin)
+git update-index --cacheinfo 100644,"$blob","$file"
+sed "s/__version__ = '$old'/__version__ = '$new'/" "$file" > "$file.tmp" && mv "$file.tmp" "$file"
+echo "version $old -> $new"

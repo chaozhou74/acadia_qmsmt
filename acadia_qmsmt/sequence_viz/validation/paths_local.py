@@ -6,6 +6,7 @@ committed to the package. Environment variables override the file:
 
     SEQVIZ_BOARD_IP            -> board_ip
     SEQVIZ_LOOPBACK_DATA_ROOT  -> loopback_data_root
+    SEQVIZ_ARCHIVE_ROOT        -> archive_root
 
 The pure off-hardware paths -- ``timing_validation.py --dryrun`` and the core
 module itself -- need none of this; only deploying (``--case``/``--all``),
@@ -23,6 +24,7 @@ _LOCAL = _HERE / "paths.local.yaml"
 _ENV = {
     "board_ip": "SEQVIZ_BOARD_IP",
     "loopback_data_root": "SEQVIZ_LOOPBACK_DATA_ROOT",
+    "archive_root": "SEQVIZ_ARCHIVE_ROOT",
 }
 
 
