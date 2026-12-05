@@ -23,9 +23,9 @@ fig, ax, trace = sv.plot_folder("/path/to/data_folder")   # static figure
 | `notebooks/` | `explore_sequence.ipynb` (interactive), `visualize_sequence.ipynb` (static) |
 | `validation/selftest.py` | hardware-free regression: traces archived folders, checks each against its own `compiled.log`, exercises every render option |
 | `docs/MAINTENANCE.md` | the workflow to update the visualizer when acadia/acadia_qmsmt change (symptom → coupling point → fix → re-validate) |
-| `docs/EMPIRICAL_CONSTANTS.md` | the only two numbers that are measured rather than derived, and the brief for tracking them down in acadia |
+| `docs/TIMING_MODEL.md` | how the tracer times DMA commands, and where each number comes from in the gateware |
 | `validation/` | the regression net for acadia/acadia_qmsmt drift: loopback test runtime, deploy/measure/compare scripts, measured results — run these when those packages change (`validation/README.md`) |
-| `docs/DEVELOPER_NOTES.md` | maintainer notes: known issues (KI_001–004), gotchas, open items |
+| `docs/DEVELOPER_NOTES.md` | maintainer notes: known issues, gotchas, open items |
 
 `tracing`/`folder`/`compiled_log` are pure data — no matplotlib. Nothing in this package
 imports PyQt5; the Qt wrapper lives in acadia_gui (see *In acadia_gui* below).
@@ -144,14 +144,52 @@ trace.registers        # {"REG0": {"source": "cache[0]", "cache_word": 0}}
 trace.register_label("REG0")           # "REG0 = cache[0]"
 ```
 
-Three ways a length gets its value, in precedence order — `Command.resolution`
-records which was used, and `summary()` reports it per register:
+A length comes from what the program loads at the selected point. `Command.resolution`
+records which applied, and `summary()` reports it per register:
 
-| `resolve_registers={"REG0": 400}` | explicit override, in cycles — for a register with no static value |
-| the cache | automatic, per sweep point |
-| `resolve_indeterminate` | blanket fallback for anything left, e.g. a DSP-driven length |
+| `override` | a pin, `resolve_registers={"REG0": 400}` or `trace.register_overrides`, in cycles |
+| `cache` | the value the program loaded at this sweep point |
+| `unknown` | the value comes from a measurement: drawn cross-hatched |
 
-`register_names={"REG0": "t_echo"}` sets a display alias.
+### Arithmetic on a register resolves too
+
+The layout executes the program, so a register computed from the cache
+(`flag.load(rounds_reg & (1 << (k - 1)))`) carries its real value at every test, and
+stepping `point` follows it: in a runtime that sweeps the round count this way, the drawn
+timeline grows round by round.
+
+### Pinning a measurement-fed register
+
+A register fed by live hardware — `qubit_e = measurement & QUADRANT_2` — has no value
+off-hardware, so the branch it gates is decided as if the measured bits were 0 and marked
+guessed. Pin it and every read of the register returns the pinned value:
+
+```python
+trace.register_overrides["REG0"] = 0        # or the bit the runtime masks for
+trace.relayout()
+```
+
+`trace.register_summary()` lists what is worth pinning, under the runtime's own variable
+name; in the GUI these are the Registers panel's spin boxes, where the minimum reads
+`auto` (no override) so a deliberate pin to 0 is distinguishable from an unset box. With
+two such registers gating a feedforward, pinning both selects each of the four paths
+exactly, with nothing left assumed. Note the units differ by kind: a
+length override is in cycles, a condition register's is the raw register word.
+
+`register_names={"REG0": "t_echo"}` sets a display alias — though usually there is
+nothing to set: every `Register()`/`DSP()` is named after the runtime's own variable
+(`t_echo = a.sequencer().Register()` is enough on its own), read straight off that
+call site's source line. `register_names` only overrides one, or fills in a name for
+a call site that isn't a plain assignment (a tuple-unpack, an attribute target).
+
+A symbolic length that turns out to be pure arithmetic over already-known numbers —
+acadia's own barrier-padding `max(a, b) - c`, most commonly — is not a register at
+all, and does not appear in `register_summary()` or the GUI's register panel; only
+genuine register/DSP-driven quantities do. It stays symbolic on the timeline itself
+(cross-hatched, at a placeholder width) rather than being laid out at that resolved
+length: the schedule this is read from can carry such a padding entry without acadia
+ever emitting a matching DMA instruction for it, so trusting the folded number for
+*layout* invents commands `compare_with_compiled_log` then can't find in the archive.
 
 ## Inter-block dead time
 
@@ -162,43 +200,44 @@ releases does the sequencer push the next block's commands, pad with the
 FIFO-latency NOPs from `calculate_trigger_delay`, and trigger again. All of it is
 dead air on every channel, and the visualizer accounts for it.
 
-**Validated against hardware.** The 4-channel DAC→ADC loopback
-(`validation/timing_validation.py`) measures pulse intervals directly. Across
-**29 cases** — straight-line, barrier-padded, stretched, register-driven, looped and
-branched — every one agrees to **≤0.14 ns** (0.028 cycles), excluding three documented
-*measurement* systematics and the two KI_004 variants:
+**Validated against hardware.** The 4-channel DAC→ADC loopback (teak,
+`validation/timing_validation.py`) measures pulse intervals directly. The 63 cases in
+`validation/loopback_timing_cases.py` are one per distinct program (no two run the same
+constructs along the same executed path with the same polls). On 2026-12-03 they agree on all
+230 measured intervals to under 1 ns, except `detune_pair` (2.2 ns), a documented edge
+*measurement* systematic of its slow-ramp detuned pulses. Some of them:
 
 ```
-case                   blocks         gaps (ns)   worst err
-single                      3            [80.0]     0.00 ns
-two_same_block              3            [80.0]     0.00 ns     back-to-back, one block
-two_blocks                  4      [75.0, 80.0]     0.09 ns
-two_blocks_1ch              4      [60.0, 80.0]     0.04 ns     1 DMA push in block 2
-two_blocks_2ch              4      [65.0, 80.0]     0.04 ns     2 pushes
-three_blocks                5 [75.0,75.0,80.0]      0.04 ns     gap recurs per boundary
-four_blocks                 6 [75,75,75,80.0]       0.14 ns     compounds correctly
-batch_nonblocking           3                []     0.00 ns     block=False, seamless
-dwell_between               3            [80.0]     0.12 ns
-register_dwell              3            [80.0]     0.04 ns     length from a register
-barrier_single_channel      3            [80.0]     0.00 ns     padding aligns all 4
-loop_2                      3     [100.0, 90.0]     0.03 ns     unrolled, back-edge costed
-loop_3                      3 [100.0,100.0,90.0]    0.09 ns     linear in pass number
-test_true                   5 [80.0, 75.0, 80.0]    0.04 ns     body taken
-test_false                  4      [95.0, 80.0]     0.10 ns     body skipped, gap predicted
+case                       intervals  worst err   what it checks
+blocks_n                           8    0.06 ns   blocking boundaries in a row
+two_blocks_1ch/2ch/3ch         1/2/3   ≤0.06 ns   1-3 DMA pushes in the next block
+register_dwell                     4    0.02 ns   a length from a register
+stretch_two_blocks_same            4    0.16 ns   a stretched pulse
+loop_n                             4    0.04 ns   loop back-edge (taken branch)
+test_true / test_false           8/4   ≤0.10 ns   test arm taken / skipped
+test_true_nospec                   8    0.13 ns   speculation=False, taken arm
+batch_drain_almost                 2    0.05 ns   block=False batch, almost-empty drain
+rb_stream_uniform                  7    0.78 ns   cache-pointer gate stream
+measure_dma_wait_cmacc             1    0.00 ns   CMACC result poll after a capture wait
+cmacc_feedback_200_40             10    0.04 ns   CMACC poll after 40 cache reads
+fifo_capacity                     16    0.11 ns   descriptor FIFO overflow (34 kept)
+fifo_almost_full_wait              1    0.00 ns   almost-full flag threshold
+random_seq                        29    0.12 ns   a generated composition
 ```
 
 Run `timing_validation.py --revalidate` for the full table.
 
-The boundary-gap model (`edge_gap()`, applied by the execution-model layout) has four
-contributions per blocking boundary:
+A blocking boundary is a poll on `dma_running`, which the sequencer runs as a PC hold.
+The dead time after a block follows from the gateware (`docs/TIMING_MODEL.md`):
 
 | term | where it comes from |
 |---|---|
-| `detect` | `Acadia._bus_latency("dma_running")` — the poll reads a value that stale, so the deassertion is seen that many cycles late. **3 cycles** on CONFIG_200 |
-| `issue` | counted **exactly out of the compiled program**: instructions from the poll through the next `Trigger DMAs`. Varies per boundary — 6 for one pulse, 15 when datamover configuration sits in between |
-| `propagate` | `dma_trigger_dataport` pipelining + the cycle the DMA takes to latch the FIFO output (see the `calculate_trigger_delay` docstring). **2 cycles**; counted once, as it applies to both blocks |
-| `branch_penalty` | **3 cycles, measured not derived**, and only on an edge crossed by a *taken* branch — a loop back-edge or a skipped `test` body. Fitted on `loop_2`/`loop_3`/`loop_2_double` (backward edges), then it predicted the forward `test_false` skip gap at 95 ns with no retuning. See `docs/EMPIRICAL_CONSTANTS.md` |
-| `measured_offset` | **1 cycle, measured not derived.** The three terms above come out exactly one cycle short at every boundary, independent of push count, while intra-block layout is exact. Which term owns it is not separable by timing alone — `detect` one low, `propagate` one low, or an unmodelled DAC start latency — so it is kept as its own named term rather than silently folded in |
+| status path | the last sample leaves the DMA, `running` clears, the running dataport and the decoder's read register pass it on, and the hold releases: the next instruction executes 5 cycles after the last output cycle |
+| instructions | the instructions the sequencer executes up to the next `Trigger DMAs`, plus 3 per taken branch (fetch refill) |
+| trigger path | the first sample leaves 4 cycles after the trigger instruction (bus register, trigger dataport, descriptor load, output register) |
+
+The emulator runs these registers cycle by cycle (`emulator.py`); the table is what they add
+up to. A poll that is already satisfied when it first executes falls through in one cycle.
 
 At 200 MHz (5 ns/cycle) that lands at **55–100 ns per blocking boundary** on the
 runtimes checked. Real cost varies with the sequence:
@@ -214,11 +253,9 @@ T2E        5 blocks   285 ns dead  ( 9.1%)
 back-to-back. That is precisely why batching with `block=False` avoids this cost,
 and the plot shows the difference directly.
 
-`detect` and `propagate` are read from firmware constants and the documented
-hardware behaviour; `issue` is counted, not modelled; the last two are measured. With
-all four terms the boundary is good to **a small fraction of a cycle** on every case
-tested — but two of the terms are empirical, so a firmware or gateware change can
-invalidate them silently. `--revalidate` is the check.
+Nothing in this is fitted. The boundary is good to **a small fraction of a cycle** on
+every loopback case; a gateware change that moves any of these numbers shows up as
+whole-cycle errors in `--revalidate`.
 Per-block numbers are on `block.gap_after` / `block.gap_breakdown`, the
 total on `trace.dead_time_ns`, and the band is drawn in the plot (`show_gaps=False`
 to hide).
@@ -266,7 +303,7 @@ amplitude fidelity for shape legibility.
 | option | values | meaning |
 |---|---|---|
 | `envelope_source` | **`memory`**, `config` | `memory` reads the DAC waveform memory, i.e. the samples actually loaded at this sweep point — swept scale, detune and phase included. `config` recomputes from the yaml, which ignores anything `load_pulse` overrode (the nominal pulse) |
-| `envelope_scale` | **`per-pulse`**, `channel`, `shared`, `absolute` | `per-pulse` normalises each pulse to its own peak, so every bar is full height and **amplitude is not readable**. The others divide by the loudest pulse on that DAC / anywhere / DAC full scale, making heights comparable |
+| `envelope_scale` | **`per-pulse`**, `channel`, `shared`, `absolute` | `per-pulse` normalises each pulse to its own peak, so every bar is full height and **amplitude is not readable**. The others divide by the loudest pulse on that DAC over all captured sweep points / anywhere over all captured sweep points / DAC full scale, making heights comparable |
 | `envelope_mode` | **`magnitude`**, `iq` | `magnitude` draws `\|s\|`, which hides detune, phase and the DRAG quadrature entirely — a −131 MHz detuned pulse looks flat-topped. `iq` draws I and Q about the lane centre and shows all three |
 
 `trace.envelope(io_name, pulse, source)` gives the samples directly; the memory
@@ -282,9 +319,9 @@ source falls back to the config when a pulse was never loaded.
 | hatched `///` grey | dwell acadia inserted to align channels at a barrier |
 | plain grey | a dwell you scheduled |
 | white outlined bar | ADC capture window |
-| cross-hatched | register/DSP-driven length, symbolic at compile time (`resolve_indeterminate=` to give it a value in cycles) |
+| cross-hatched | a length from a measured value: not known off-hardware (pin the register to draw one) |
 | dotted vertical | barrier inside a synchronizer block |
-| dashed violet box | conditional region — one pass shown, real count is data-dependent |
+| dashed violet box | conditional region; captioned with its condition, plus `— guessed` when the branch could not be decided |
 | pink band | inter-block dead time — see above |
 
 Above ~400 bars in view, per-bar labels and envelopes are dropped — they are
@@ -299,35 +336,20 @@ and they come back.
   placeholder rewritten every run (`swap_copy1` in the DR-tomography runtime) is
   drawn with whatever the selected point loaded; nothing on the plot flags that
   it is 1 of N. Step `point` to see the others.
-- **Register resolution needs an unambiguous cache.** Multiple registers or
-  multiple cache words in play fall back to `resolve_indeterminate`.
 - **Tracing the same runtime object twice fails** (`Processor data is non-empty`) —
   `main()` recompiles onto a sequencer that already holds a program. `trace_folder`
   builds a fresh runtime each call, so this only bites when reusing a live object.
-- **Register-driven lengths are symbolic** at compile time. Pass
-  `resolve_indeterminate` (in cycles) to render a concrete instance.
-- **Two terms in the inter-block gap are empirical** — the +1 cycle boundary offset
-  and the 3-cycle taken-branch penalty. They hold across 29 measured cases, but they
-  are not derived from anything, so a gateware change could invalidate them without
-  any error being raised. `docs/EMPIRICAL_CONSTANTS.md`; re-check with
-  `timing_validation.py --revalidate`.
-- **`repeat_until` shows one pass.** Its trip count depends on a live measurement,
-  so there is nothing to unroll. The region is drawn once, outlined, and captioned
-  `repeat_until(REG0 == 0) — 1 pass shown; real count is data-dependent`. With
-  active reset the real duration is longer by (extra passes) × the body.
-  `loop(N)` does *not* have this limit — it is unrolled exactly (validated to
-  ≤0.09 ns) and each pass is captioned `pass k of N`.
-- **`test(speculation=False)` is not modelled — KI_004.** That layout puts the body
-  out of line, so address order stops being execution order and the instruction
-  count does not apply; measured 25 ns out on the taken arm, and the skipped arm
-  *hangs the sequencer*. Such a region lands in `trace.unsupported_paths` and is
-  captioned `TIMING NOT MODELLED (see KI_004)` rather than drawn as if trusted.
-  The default `speculation=True` is validated on both arms (0.04 / 0.10 ns).
-- **An undecidable `test` is assumed taken.** If the condition cannot be resolved
-  from the cache, the body is drawn and the block is listed in
-  `trace.assumed_paths`, with the caption saying `assumed taken`. Force the other
-  arm without re-tracing:
-  `trace.path_choices[block_index] = False; trace.relayout()` (same for
-  `trace.loop_counts[block_index] = n`).
+- **The timing is read off the gateware**, not measured at run time, so a gateware change
+  would not raise any error. `docs/TIMING_MODEL.md` lists what the emulator models;
+  re-check with `timing_validation.py --revalidate`.
+- **A decision on a measured value is a guess.** A `test`, `loop` exit or `repeat_until`
+  exit that depends on a measurement is decided as if the measured bits were 0 (one
+  consistent value, so complementary tests draw exactly one arm), captioned `— guessed`,
+  and listed in `trace.assumed_paths`; everything after the first such decision
+  (`trace.assumed_from`) is drawn on that guess. Decide it with a pin, without re-tracing:
+  `trace.path_choices[key] = False; trace.relayout()`, or `trace.loop_counts[key] = n`
+  (`key` from `control_flow_summary()`).
+- **`test(speculation=False)` hangs the board on its skipped arm (KI_004).** The trace shows
+  the same: the program restarts at address 0 and the layout stops with "did not halt".
 - **Readout kernel `.npy` files are not archived** with the folder. If one has
   moved, window loading fails; this does not affect the timeline.

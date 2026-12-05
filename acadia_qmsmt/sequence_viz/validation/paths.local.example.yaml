@@ -14,6 +14,9 @@ board_ip: "10.0.0.1"
 # Where deployed loopback runs are archived, and what --revalidate / --analyse read.
 loopback_data_root: "/path/to/test_loopback"
 
+# Root of the experiment data archive that archive_checks.py walks (newest run of each runtime class).
+archive_root: "/path/to/data_root"
+
 # Optional: station config for the loopback board. Defaults to
 # validation_board_config.yaml next to timing_validation.py if omitted.
 # yaml_path: "/path/to/validation_board_config.yaml"

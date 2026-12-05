@@ -15,31 +15,56 @@ Paths below are relative to the `sequence_viz/` package root.
 |---|---|---|
 | `python validation/timing_validation.py --dryrun all` | packages only | compile-time / trace breakage on every case |
 | `python validation/selftest.py` | archived data (see below) | a trace that fails or no longer matches its own `compiled.log` — i.e. any decode/hook/format change |
-| `python validation/timing_validation.py --revalidate` | archived measured runs | changes to the *timing model* (gap counting, empirical constants) that a trace alone wouldn't reveal, re-derived against measured intervals |
+| `python validation/timing_validation.py --revalidate` | archived measured runs | changes to the *timing model* (the emulator's registers, the firmware settings it reads) that a trace alone wouldn't reveal, re-derived against measured intervals |
+| the scripts below, each `python validation/<script>.py` | packages only | engine and drawing behaviour on small purpose-built runtimes |
+| `python validation/degenerate_sweep.py` | packages only | every case with its shape parameters at their edge values (0, 1): no trace or drawing fault, a box for every construct that ran; runs that never end and acadia's refusals reported |
+| `python validation/archive_checks.py` | the data archive (`archive_root`) | the newest run of every runtime class: compiled.log match, the figure at 8 canvas sizes in both themes, zooms and hovers in the notebook view |
 | `python validation/timing_validation.py --all` | the loopback board | full re-measure — only needed if the gateware itself changed |
 
-Green `--dryrun` + `--revalidate` + `selftest.py` (currently: worst 0.14 ns, 6/6 folders) means
-the model still holds against the installed acadia/acadia_qmsmt.
+Green `--dryrun` + `--revalidate` + `selftest.py` means the model still holds against the
+installed acadia/acadia_qmsmt. `timing_validation.py` ends with PASSED or FAILED and the reason for
+each failure, and exits 0 or 1. A measured run fails when its trace draws no pulse, when it drops
+pulses, when an interval is off by 1 ns or more (except the known systematics), or when it compares
+nothing on a channel that does not follow a guessed decision.
+
+Board-free checks, each printing PASS:
+
+| script | checks |
+|---|---|
+| `conditional_register_dma.py` | a conditional store into a register selects the right DMA word and envelope |
+| `streamed_row_conditions.py` | cache rows of words, lengths and selectors, two row counts, point switching |
+| `register_minus_one.py` | a stored length − 1 of 0 is one cycle (fixed cache and pointer read), and a pin of it |
+| `fixed_register_reloads.py` | one register reloaded from the cache per block |
+| `cache_only_tracing.py` | a cached wait in all 8 combinations of envelopes, point capture and point |
+| `complementary_tests.py` | complementary tests on a measured value draw one arm, both marked assumed |
+| `explicit_dma_wait.py` | a wait on one channel's `dma_running` bit honours its mask |
+| `unloaded_memory.py` | a played but never loaded pulse memory is flagged (red box, warning) |
+| `hover_samples.py` | the hover reads the played sample, from the plot's envelope source |
+| `masked_conditions.py` | `(reg & 3) == 1` / `!= 1` on cache 0, 1, 2, 5 plays exactly one arm, decided from data |
+| `loading_cases.py` | opening a run: a runtime's own load() is used without reading records, a broken saved qmsmt falls back and says why, an older acadia gets a clear error, an edited run is never drawn from stale code |
+| `one_pass_pins.py` | a pin on one execution of a nested loop or test changes that execution only; the construct pin covers the rest |
+| `dry_run_isolation.py` | tracing leaves the runtime's pulse settings as they were and never reaches its data manager |
 
 ## Setup
 
-`--all`/`--revalidate`/`selftest.py` need station-specific paths (board IP, data roots), read
+`--all`/`--revalidate`/`selftest.py`/`archive_checks.py` need station-specific paths (board IP, data roots), read
 from a gitignored `paths.local.yaml`:
 
     cp validation/paths.local.example.yaml validation/paths.local.yaml   # then edit
 
-`--dryrun` needs none of it. `loopback_timing_cases.py` holds the 29 test sequences.
+`--dryrun` needs none of it. `loopback_timing_cases.py` holds the 63 test sequences.
 
 ## What it's guarding (the coupling surface)
 
 - **Text formats** (most fragile): `pprint()` markers/regexes in `tracing.py`; the `compiled.log`
   format and DMA word encoding in `compiled_log.py`.
 - **Internal hooks**: the `DMASynchronizer.{create,merge}_schedules`/`__exit__` monkeypatch, the
-  `Sequencer.{test,loop,repeat_until,bus_read}` wraps, `_compiled_program`, `_firmware`,
+  `Sequencer.{test,loop,repeat_until}` wraps, `Instruction.instances`, `_compiled_program`, `_firmware`,
   `_bus_latency`, the `fake_attach` memory pools, and runtime privates (`_ios`, `_config`,
   `_pulse_cache`, `io.channel`).
-- **Gateware constants**: `MEASURED_BOUNDARY_OFFSET`, `MEASURED_BRANCH_PENALTY` in `tracing.py`
-  (see `../docs/EMPIRICAL_CONSTANTS.md`).
+- **Gateware model**: the instruction encoding, the sequencer, bus and DMA registers in
+  `emulator.py`, read against acadia's VHDL and firmware configuration (see
+  `../docs/TIMING_MODEL.md`).
 
 Only a thin public-API layer (`Acadia.compile`, `io.compute_pulse`, `saved_runtime_loader`, …)
 is stable. Everything else above is what these checks defend.
@@ -72,7 +97,7 @@ Two corollaries used throughout:
 **Edge detection vs. amplitude-varying back-to-back trains (measurement systematic).** The rising
 edge is taken at 50% of the *merged region's* peak — deliberate, because it is robust to ramp shape
 and pulse length (a low fixed threshold re-introduces the ramp bias above). But when back-to-back
-pulses of *different amplitude* merge into one region (e.g. `rb_stream`'s "8 basic gates" =
+pulses of *different amplitude* merge into one region (e.g. an RB stream's "8 basic gates" =
 lo/mid/hi), the low/mid gates never cross the high gate's half-max, so the detected edge latches
 onto the first *high* gate — the region reads late by (leading low gates) × (gate period). This is
 a **measurement** artifact, not a model error: the region *start* (first above-threshold sample)
@@ -84,41 +109,31 @@ segmentation and would trade a well-understood artifact for a subtler one; not w
 
 ## Timing (straight-line + barriers)
 
-The model was initially one cycle short at every blocking boundary. Varying the DMA push count
-in the second block was the discriminator — `issue` scales with pushes (+5 ns each, exactly as
-counted), the residual stayed at +1.00 cycle regardless — proving the instruction counting is
-correct and the shortfall is a fixed per-boundary constant. It compounds linearly
-(`four_blocks` across 3 boundaries ≤0.14 ns) and is absent intra-block (back-to-back pulses,
-`dwell`, `block=False` batching all exact). Carried as `MEASURED_BOUNDARY_OFFSET` (KI_003)
-rather than folded into a derived term, since timing alone cannot say which term owns it; fitted
-on one case, it then predicted `two_blocks_3ch`, `four_blocks`, `barrier_uneven` with no
-retuning.
-
-Register-driven dwell (the T1/T2 shape) checked against a measured interval: predicted 420.0,
-measured ≤0.04 ns. A `use_stretch` pulse is three DMA commands (first half / park / second half)
-summed by the visualizer; validated with `stretch_two_blocks_same` (identical pulses, so the
-ramp systematic cancels): ≤0.15 ns. `--dryrun` calls the real `acadia.compile()`, so it
-reproduces board compile errors off-hardware — that is how KI_002 (the barrier `max()` bug,
-since fixed in acadia) was found with zero hardware runs.
+Varying the DMA push count in the next block (`two_blocks_1ch/2ch/3ch`) checks the instruction
+counting: each push moves the boundary by exactly one cycle. `blocks_n` compounds boundaries, and
+intra-block layout (back-to-back pulses, `dwell`, `block=False` batching) is exact. A
+register-driven dwell (`register_dwell`) and a `use_stretch` pulse (`stretch_two_blocks_same`,
+identical pulses so the ramp systematic cancels) agree to ≤0.16 ns. `--dryrun` calls the real
+`acadia.compile()`, so it reproduces board compile errors off-hardware -- that is how KI_002 (the
+barrier `max()` bug, since fixed in acadia) was found with zero hardware runs.
 
 ```
-case                   blocks              gaps (ns)  worst err
-single                      3                 [80.0]     0.00 ns
-two_same_block              3                 [80.0]     0.00 ns
-two_blocks                  4           [75.0, 80.0]     0.09 ns
-two_blocks_1ch/2ch/3ch      4        [60/65/70, 80.0]  ≤0.13 ns
-three_blocks                5     [75.0, 75.0, 80.0]     0.04 ns
-four_blocks                 6 [75.0,75.0,75.0,80.0]      0.14 ns
-batch_nonblocking           3                     []     0.00 ns
-dwell_between               3                 [80.0]     0.12 ns
-register_dwell              3                 [80.0]     0.04 ns
-stretch / stretch_then_pulse 3                [80.0]     0.00 ns
-stretch_two_blocks_same     4          [100.0, 80.0]     0.15 ns
-barrier_single/uneven/2ch   3                 [80.0]   ≤0.02 ns
+case                       intervals  worst err   what it checks
+blocks_n                           8    0.06 ns   blocking boundaries in a row
+two_blocks_1ch/2ch/3ch         1/2/3   ≤0.06 ns   1-3 DMA pushes in the next block
+register_dwell                     4    0.02 ns   a length from a register
+stretch_two_blocks_same            4    0.16 ns   a stretched pulse
+loop_n                             4    0.04 ns   loop back-edge (taken branch)
+test_true / test_false           8/4   ≤0.10 ns   test arm taken / skipped
+test_true_nospec                   8    0.13 ns   speculation=False, taken arm
+batch_drain_almost                 2    0.05 ns   block=False batch, almost-empty drain
+rb_stream_uniform                  7    0.78 ns   cache-pointer gate stream
+measure_dma_wait_cmacc             1    0.00 ns   CMACC result poll after a capture wait
+cmacc_feedback_200_40             10    0.04 ns   CMACC poll after 40 cache reads
+fifo_capacity                     16    0.11 ns   descriptor FIFO overflow (34 kept)
+fifo_almost_full_wait              1    0.00 ns   almost-full flag threshold
+random_seq                        29    0.12 ns   a generated composition
 ```
-
-`stretch_two_blocks` is kept as a demonstration of the mixed-ramp systematic and listed in
-`KNOWN_SYSTEMATIC` so it is not scored as a failure.
 
 ## Frequency, phase, shape
 
@@ -142,30 +157,18 @@ slow-ramp ones.** All are in `KNOWN_SYSTEMATIC`.
 
 ## Branch-aware layout
 
-A compiled `Block` exists once but a loop body *runs* N times, so the trace carries two lists:
-`trace.blocks` (compiled structure) and `trace.placements` (what executes — loops unrolled,
-skipped `test` bodies dropped). `execution_plan()` → `relayout()` builds placements with their
-own command copies, so changing a loop count or branch choice is a re-layout, not a re-trace.
-
-Gaps on executed edges are counted from the compiled program along the path actually taken (for
-a loop, backwards through the branch). A **taken branch costs 3 cycles beyond the count**
-(`MEASURED_BRANCH_PENALTY`), established by the same discrimination trick — a 4-push body
-measured 20 cycles vs 11 counted, an 8-push body 21 vs 12, and `loop_3`'s intervals are exactly
-linear (220/440 ns), so the cost is per edge. The strongest single result is `test_false`: the
-skipped-body gap `detect 3 + issue 10 + propagate 2 + boundary 1 + branch 3 = 19 cyc = 95 ns`
-was **predicted**, not fitted.
+A compiled `Block` exists once but a loop body runs N times, so the trace carries two lists:
+`trace.blocks` (compiled structure) and `trace.placements` (what executed). The emulator runs
+the program, so loops, skipped `test` bodies, cache-driven counts and streamed gates come out of
+the execution itself; changing a pin is a re-layout, not a re-trace.
 
 | claim | result |
 |---|---|
-| loop unrolled to executed timeline | ✅ ≤0.09 ns (`loop_2/3/2_double`) |
-| loop back-edge gap | ✅ derived from the compiled program |
-| `test` taken / skipped (`speculation=True`) | ✅ 0.04 / 0.10 ns (skip **predicted**) |
-| taken-branch cost | ⚠️ 3 cycles, empirical — see `../docs/EMPIRICAL_CONSTANTS.md` |
-| `test(speculation=False)` | ❌ unsupported (KI_004); one arm hangs the board |
-| `repeat_until` | ➖ data-dependent count; one pass drawn and labelled as such |
+| loop unrolled to executed timeline | ✅ (`loop_n`) |
+| taken-branch cost | ✅ 3 cycles, the fetch refill (`../docs/TIMING_MODEL.md`) |
+| `test` taken / skipped, both `speculation` settings | ✅ |
+| `test(speculation=False)` skipped arm | ❌ hangs the board (KI_004); the trace reports that the program does not halt |
+| `repeat_until` | ✅ when its condition is known; guessed (and labelled) on a measured value |
 
-`speculation=False` places the body out of line, so address order stops being execution order:
-`test_true_nospec` mistimes 25 ns and `test_false_nospec` hangs the sequencer (do not redeploy).
-Both are marked UNSUPPORTED; the renderer captions them "TIMING NOT MODELLED (see KI_004)".
-`speculation=True` (the default) is correct on both arms. See `../docs/DEVELOPER_NOTES.md` for
-the KI_004 root cause and open items, and `../docs/EMPIRICAL_CONSTANTS.md` for the two constants.
+See `../docs/DEVELOPER_NOTES.md` for the KI_004 root cause and open items, and
+`../docs/TIMING_MODEL.md` for the timing model.

@@ -61,6 +61,17 @@ cd path/to/acadia_qmsmt
 pip install -e .
 ```
 
+### Version
+
+The version is in `acadia_qmsmt/_version.py` (`acadia_qmsmt.__version__`; `setup.py` reads it). A git
+hook bumps its last digit on every commit (not on `--amend`, and not when the commit changes the
+version by hand, e.g. to bump the first two digits). Enable it once per clone:
+```
+git config core.hooksPath .githooks
+```
+acadia_gui reads the version at run time: its SeeQuence view needs a minimum qmsmt version. The
+installed package metadata (`pip show`) keeps the version of the day of `pip install -e .`.
+
 ### Explore notebooks and examples
 
 The `examples` folder includes notebooks and example yaml files for getting started with experiments.

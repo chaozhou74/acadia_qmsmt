@@ -1,4 +1,6 @@
 from typing import Union
+import importlib.abc
+import importlib.machinery
 import importlib.util
 import inspect
 import sys
@@ -45,8 +47,10 @@ def local_modules(path: Union[str, Path],
     elif module_names is None:
         module_names = []
 
-    # Put local path first in sys.path
+    # Put local path first in sys.path, and find the folder's own modules from their source
     sys.path.insert(0, path)
+    finder = _FolderFinder(path)
+    sys.meta_path.insert(0, finder)
 
     def _remove_modules():
         # remove previously imported modules
@@ -63,11 +67,38 @@ def local_modules(path: Union[str, Path],
         # clear out whatever we imported while in the local context
         _remove_modules()
 
-        # remove the temporary sys.path entry
+        # remove the temporary sys.path entry and the finder
         try:
             sys.path.remove(path)
         except ValueError:
             pass
+        if finder in sys.meta_path:
+            sys.meta_path.remove(finder)
+
+
+class _SourceOnlyLoader(importlib.machinery.SourceFileLoader):
+    """Compiles a run folder's module from its source every time: never reads or writes its
+    ``__pycache__``. Writing would leave a ``__pycache__`` in every data folder opened; reading
+    would load old code after a quick edit (a cached file counts as current when the source has
+    the same size and modification second)."""
+
+    def get_code(self, fullname):
+        path = self.get_filename(fullname)
+        return compile(self.get_data(path), path, "exec", dont_inherit=True)
+
+
+class _FolderFinder(importlib.abc.MetaPathFinder):
+    """Finds the modules saved in a run folder (e.g. its ``acadia_qmsmt.py``), source only."""
+
+    def __init__(self, folder):
+        self.folder = os.fspath(folder)
+
+    def find_spec(self, name, path=None, target=None):
+        candidate = os.path.join(self.folder, name + ".py")
+        if "." in name or not os.path.isfile(candidate):
+            return None
+        return importlib.util.spec_from_file_location(name, candidate,
+                                                      loader=_SourceOnlyLoader(name, candidate))
 
 
 def _get_classes_in_module(module_path: str):
@@ -87,7 +118,8 @@ def _get_classes_in_module(module_path: str):
         del sys.modules[module_name]
 
     # Load the module from the given path
-    spec = importlib.util.spec_from_file_location(module_name, str(module_path))
+    spec = importlib.util.spec_from_file_location(
+        module_name, str(module_path), loader=_SourceOnlyLoader(module_name, str(module_path)))
     module = importlib.util.module_from_spec(spec)
     sys.modules[module_name] = module
     spec.loader.exec_module(module)
